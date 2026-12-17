@@ -27,7 +27,9 @@ namespace gdk::collisions {
     public:
         virtual ~scene() = default;
 
-        /// \brief performs collision detection & response for all colliders in the scene
+        /// \brief performs collision detection & response for all colliders in the scene, and lets go of the static
+        /// colliders dropped, as many as scene_policy::STATICS_LET_GO_AN_UPDATE. Until then every query still goes
+        /// through them, so a scene that is only queried must be updated too, with no time passing
         void update(const delta_time_type aDeltaTime) { do_update(aDeltaTime); }
 
         /// \brief hand this step's collision and trigger events to the observers.

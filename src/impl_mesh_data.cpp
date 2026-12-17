@@ -6,6 +6,7 @@
 #include <gdk/collisions/impl_triangle_normal.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -56,14 +57,16 @@ impl_mesh_data::impl_mesh_data(std::vector<vector3_type> aVertices,
     std::iota(m_Order.begin(), m_Order.end(), 0u);
 
     std::vector<vector3_type> centroids(count);
+    std::vector<bounds> boxes(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         vector3_type a, b, c;
         triangle(i, a, b, c);
         centroids[i] = (a + b + c) / 3.0f;
+        boxes[i] = bounds{vector3_type::min(a, vector3_type::min(b, c)), vector3_type::max(a, vector3_type::max(b, c))};
     }
 
     m_Nodes.reserve(2 * count);
-    build(0, count, centroids);
+    build(0, count, boxes, centroids);
 
     flag_internal_edges(aCoplanarTolerance);
 }
@@ -72,30 +75,46 @@ void impl_mesh_data::flag_internal_edges(const floating_point_type aCoplanarTole
     const auto count = static_cast<std::uint32_t>(triangle_count());
     m_InternalEdges.assign(count, 0);
 
-    struct placed final {
-        floating_point_type x;
-        floating_point_type y;
-        floating_point_type z;
-        std::uint32_t vertex;
+    const auto bits = [](const floating_point_type aValue) -> std::uint64_t {
+        return std::bit_cast<std::uint32_t>(aValue == 0 ? floating_point_type{0} : aValue);
     };
 
-    const auto before = [](const placed &aLeft, const placed &aRight) {
-        if (aLeft.x != aRight.x) return aLeft.x < aRight.x;
-        if (aLeft.y != aRight.y) return aLeft.y < aRight.y;
-        return aLeft.z < aRight.z;
-    };
+    std::size_t slots = 16;
+    while (slots < m_Vertices.size() * 2) slots <<= 1;
 
-    std::vector<placed> byPosition;
-    byPosition.reserve(m_Vertices.size());
-    for (std::uint32_t v = 0; v < m_Vertices.size(); ++v)
-        byPosition.push_back({m_Vertices[v].x, m_Vertices[v].y, m_Vertices[v].z, v});
-
-    std::sort(byPosition.begin(), byPosition.end(), before);
-
+    std::vector<std::uint32_t> table(slots, 0);
     std::vector<std::uint32_t> canonical(m_Vertices.size());
-    for (std::size_t i = 0; i < byPosition.size(); ++i)
-        canonical[byPosition[i].vertex] = i > 0 && !before(byPosition[i - 1], byPosition[i])
-            ? canonical[byPosition[i - 1].vertex] : byPosition[i].vertex;
+
+    for (std::uint32_t v = 0; v < m_Vertices.size(); ++v) {
+        constexpr std::uint64_t HASH_FINALIZER_MULTIPLIER = 0xFF51AFD7ED558CCDull;
+        constexpr std::uint64_t HASH_X_MULTIPLIER = 0x9E3779B97F4A7C15ull;
+        constexpr std::uint64_t HASH_Y_MULTIPLIER = 0xC2B2AE3D27D4EB4Full;
+        constexpr std::uint64_t HASH_Z_MULTIPLIER = 0x165667B19E3779F9ull;
+
+        const auto &here = m_Vertices[v];
+        auto hash = bits(here.x) * HASH_X_MULTIPLIER 
+            + bits(here.y) * HASH_Y_MULTIPLIER 
+            + bits(here.z) * HASH_Z_MULTIPLIER;
+        hash ^= hash >> 33;
+        hash *= HASH_FINALIZER_MULTIPLIER;
+        hash ^= hash >> 33;
+
+        for (auto at = static_cast<std::size_t>(hash) & (slots - 1);; at = (at + 1) & (slots - 1)) {
+            if (table[at] == 0) {
+                table[at] = v + 1;
+                canonical[v] = v;
+                break;
+            }
+
+            const auto other = table[at] - 1;
+            const auto &there = m_Vertices[other];
+
+            if (there.x == here.x && there.y == here.y && there.z == here.z) {
+                canonical[v] = other;
+                break;
+            }
+        }
+    }
 
     struct side final {
         std::uint64_t key;
@@ -186,13 +205,13 @@ const impl_mesh_data::bounds &impl_mesh_data::root_bounds() const {
 }
 
 std::uint32_t impl_mesh_data::build(const std::uint32_t aFirst, const std::uint32_t aCount,
-    std::span<const vector3_type> aCentroids) {
+    std::span<const bounds> aBoxes, std::span<const vector3_type> aCentroids) {
     const auto self = static_cast<std::uint32_t>(m_Nodes.size());
     m_Nodes.push_back(node{});
 
-    auto box = bounds_of(m_Order[aFirst]);
+    auto box = aBoxes[m_Order[aFirst]];
     for (std::uint32_t i = 1; i < aCount; ++i) {
-        const auto b = bounds_of(m_Order[aFirst + i]);
+        const auto &b = aBoxes[m_Order[aFirst + i]];
         box.min = vector3_type::min(box.min, b.min);
         box.max = vector3_type::max(box.max, b.max);
     }
@@ -211,22 +230,25 @@ std::uint32_t impl_mesh_data::build(const std::uint32_t aFirst, const std::uint3
         ? (extent.x > extent.z ? 0 : 2)
         : (extent.y > extent.z ? 1 : 2);
 
-    const auto component = [axis](const vector3_type &aVector) {
-        return axis == 0 ? aVector.x : (axis == 1 ? aVector.y : aVector.z);
-    };
-
     const auto begin = m_Order.begin() + aFirst;
     const auto middle = begin + aCount / 2;
-    std::nth_element(begin, middle, begin + aCount,
-        [&](const std::uint32_t aLeft, const std::uint32_t aRight) {
-            const auto left = component(aCentroids[aLeft]);
-            const auto right = component(aCentroids[aRight]);
-            return left != right ? left < right : aLeft < aRight;
-        });
+
+    const auto split = [&](const auto aComponent) {
+        std::nth_element(begin, middle, begin + aCount,
+            [&](const std::uint32_t aLeft, const std::uint32_t aRight) {
+                const auto left = aComponent(aCentroids[aLeft]);
+                const auto right = aComponent(aCentroids[aRight]);
+                return left != right ? left < right : aLeft < aRight;
+            });
+    };
+
+    if (axis == 0) split([](const vector3_type &aVector) { return aVector.x; });
+    else if (axis == 1) split([](const vector3_type &aVector) { return aVector.y; });
+    else split([](const vector3_type &aVector) { return aVector.z; });
 
     const auto half = aCount / 2;
-    build(aFirst, half, aCentroids);
-    m_Nodes[self].right = build(aFirst + half, aCount - half, aCentroids);
+    build(aFirst, half, aBoxes, aCentroids);
+    m_Nodes[self].right = build(aFirst + half, aCount - half, aBoxes, aCentroids);
     return self;
 }
 

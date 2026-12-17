@@ -5,6 +5,9 @@
 
 #include <gdk/collisions/types.h>
 
+#include <cstddef>
+#include <limits>
+
 namespace gdk::collisions {
     /// \brief tuning for make_scene; the defaults suit bodies about a unit across
     struct scene_policy final {
@@ -31,6 +34,11 @@ namespace gdk::collisions {
 
         /// \brief how close |cos| between two clip planes must be to 1 for them to count as parallel
         floating_point_type CLIP_PLANE_PARALLEL_COSINE{0.9999995f};
+
+        /// \brief the most static colliders dropped that one update lets go of, those dropped first first. The rest
+        /// wait for the next, every query still going through them; so a great many dropped at once are let go of
+        /// over several updates
+        std::size_t STATICS_LET_GO_AN_UPDATE{std::numeric_limits<std::size_t>::max()};
     };
 }
 

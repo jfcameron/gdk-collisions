@@ -710,6 +710,17 @@ TEST_CASE("gdk::overlap a flat seam between triangles is flagged, a real edge is
         REQUIRE(pSplit->internal_edges(1) == 0b001);
     }
 
+    SECTION("a corner repeated at minus zero is the corner at zero")
+    {
+        const auto pSigned = std::dynamic_pointer_cast<const impl_mesh_data>(make_mesh_data(
+            {{0, 0, 0}, {2, 0, 0}, {2, 0, 2},
+             {-0.0f, -0.0f, -0.0f}, {2, 0, 2}, {0, 0, 2}},
+            {0, 1, 2, 3, 4, 5}));
+
+        REQUIRE(pSigned->internal_edges(0) == 0b100);
+        REQUIRE(pSigned->internal_edges(1) == 0b001);
+    }
+
     SECTION("an edge three triangles share is not flagged, however flat")
     {
         const auto pFan = std::dynamic_pointer_cast<const impl_mesh_data>(make_mesh_data(

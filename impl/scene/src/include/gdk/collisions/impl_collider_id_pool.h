@@ -5,6 +5,7 @@
 
 #include <gdk/collisions/impl_collision_types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <mutex>
 #include <vector>
@@ -31,12 +32,15 @@ namespace gdk::collisions {
             catch (...) {}
         }
 
-        /// \brief the ids released since the last call, now set aside until an update has passed
-        [[nodiscard]] std::vector<collider_id_type> collect() {
+        /// \brief at most aMost of the ids released and not yet collected, those released first, now set aside until
+        /// an update has passed. The rest stay released
+        [[nodiscard]] std::vector<collider_id_type> collect(const std::size_t aMost) {
             std::lock_guard lock(m_Mutex);
 
-            auto released = std::move(m_Released);
-            m_Released.clear();
+            const auto taken = static_cast<std::ptrdiff_t>(std::min(aMost, m_Released.size()));
+
+            std::vector<collider_id_type> released(m_Released.begin(), m_Released.begin() + taken);
+            m_Released.erase(m_Released.begin(), m_Released.begin() + taken);
 
             m_Collected.insert(m_Collected.end(), released.begin(), released.end());
 

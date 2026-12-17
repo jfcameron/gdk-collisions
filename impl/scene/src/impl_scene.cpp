@@ -225,7 +225,7 @@ void impl_scene::register_static(const impl_collider_ptr_type &aBody, const bool
 void impl_scene::forget_dead_statics() {
     std::vector<std::uint32_t> removed;
 
-    for (const auto id : m_Ids->collect()) {
+    for (const auto id : m_Ids->collect(m_Policy.STATICS_LET_GO_AN_UPDATE)) {
         if (id >= m_StaticRowOfId.size() || m_StaticRowOfId[id] == NO_ROW) continue;
 
         const auto row = m_StaticRowOfId[id];

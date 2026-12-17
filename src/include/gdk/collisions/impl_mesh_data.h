@@ -71,7 +71,7 @@ namespace gdk::collisions {
 
         /// \brief recursively build the subtree covering m_Order[aFirst, aFirst + aCount) and
         /// return its node index
-        std::uint32_t build(const std::uint32_t aFirst, const std::uint32_t aCount,
+        std::uint32_t build(const std::uint32_t aFirst, const std::uint32_t aCount, std::span<const bounds> aBoxes,
             std::span<const vector3_type> aCentroids);
 
         [[nodiscard]] bounds bounds_of(const std::uint32_t aTriangle) const;

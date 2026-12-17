@@ -443,6 +443,7 @@ TEST_CASE("gdk::make_scene refuses a policy it cannot run", "[gdk::collision]")
         exception);
     REQUIRE_THROWS_AS(make_scene(nullptr, nullptr,
         scene_policy{.CLIP_PLANE_PARALLEL_COSINE = 1.5f}), exception);
+    REQUIRE_THROWS_AS(make_scene(nullptr, nullptr, scene_policy{.STATICS_LET_GO_AN_UPDATE = 0}), exception);
 }
 
 TEST_CASE("gdk::make_std_kernels refuses a policy it cannot run", "[gdk::collision]")

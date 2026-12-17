@@ -295,3 +295,72 @@ TEST_CASE("gdk::scene gives an empty compound no geometry", "[gdk::collision]")
         REQUIRE(pCompound->part_count() == 0);
     }
 }
+
+TEST_CASE("gdk::scene lets go of at most so many dropped statics an update and queries pass through the rest",
+    "[gdk::collision]")
+{
+    const auto scene = make_scene(nullptr, nullptr, scene_policy{.STATICS_LET_GO_AN_UPDATE = 2});
+
+    const auto box_at = [&](const vector3_type &aCentre) {
+        matrix4x4_type transform;
+        transform.set_translation(aCentre);
+
+        return scene->make_static_aabb_collider(transform, {0.5f, 0.5f, 0.5f});
+    };
+
+    const auto id_of = [](const const_aabb_collider_ptr_type &pBox) {
+        return std::dynamic_pointer_cast<const impl_collider>(pBox)->id();
+    };
+
+    const auto top_below = [&]() -> floating_point_type {
+        const auto hit = scene->raycast_static({0, 20, 0}, {0, -1, 0}, 40.0f);
+
+        REQUIRE(hit);
+
+        return hit->point.y;
+    };
+
+    matrix4x4_type identity;
+    const auto pFloor = scene->make_static_aabb_collider(identity, {4, 0.5f, 4});
+
+    std::vector<const_aabb_collider_ptr_type> stacked;
+    std::vector<collider_id_type> dropped;
+
+    for (int at = 1; at <= 5; ++at) {
+        stacked.push_back(box_at({0, 2.0f * static_cast<floating_point_type>(at), 0}));
+        dropped.push_back(id_of(stacked.back()));
+    }
+
+    REQUIRE(top_below() == Approx(10.5f));
+
+    for (auto &pBox : stacked) pBox.reset();
+
+    REQUIRE(top_below() == Approx(0.5f));
+
+    scene->update(0);
+
+    REQUIRE(top_below() == Approx(0.5f));
+
+    const auto pAgain = box_at({0, 6, 0});
+    const auto pAside = box_at({10, 0, 0});
+    const auto pFurther = box_at({20, 0, 0});
+
+    REQUIRE(top_below() == Approx(6.5f));
+
+    const std::vector<collider_id_type> firstTwo{dropped[0], dropped[1]};
+
+    REQUIRE(std::is_permutation(firstTwo.begin(), firstTwo.end(),
+        std::vector<collider_id_type>{id_of(pAgain), id_of(pAside)}.begin()));
+    REQUIRE(std::find(dropped.begin(), dropped.end(), id_of(pFurther)) == dropped.end());
+
+    scene->update(0);
+    scene->update(0);
+
+    REQUIRE(top_below() == Approx(6.5f));
+
+    const std::vector<collider_id_type> lastThree{dropped[2], dropped[3], dropped[4]};
+    const std::vector<collider_id_type> made{id_of(box_at({30, 0, 0})), id_of(box_at({40, 0, 0})),
+        id_of(box_at({50, 0, 0}))};
+
+    REQUIRE(std::is_permutation(lastThree.begin(), lastThree.end(), made.begin()));
+}

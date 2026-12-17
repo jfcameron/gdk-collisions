@@ -21,6 +21,7 @@ void gdk::collisions::require_valid_policy(const scene_policy &aPolicy) {
 
     at_least_one(aPolicy.STEPS_PER_UPDATE, "STEPS_PER_UPDATE");
     at_least_one(aPolicy.CONSERVATIVE_ADVANCEMENT_MAX_STEPS, "CONSERVATIVE_ADVANCEMENT_MAX_STEPS");
+    at_least_one(aPolicy.STATICS_LET_GO_AN_UPDATE, "STATICS_LET_GO_AN_UPDATE");
 
     if (!(aPolicy.CLIP_PLANE_PARALLEL_COSINE > 0) || aPolicy.CLIP_PLANE_PARALLEL_COSINE > 1)
         refuse("CLIP_PLANE_PARALLEL_COSINE", "in (0, 1]");
