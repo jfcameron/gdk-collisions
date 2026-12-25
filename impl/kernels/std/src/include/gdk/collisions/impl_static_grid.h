@@ -36,8 +36,17 @@ namespace gdk::collisions {
 
     [[nodiscard]] bool bounds_overlap(const bounds &aFirst, const bounds &aSecond);
 
-    /// \brief how many cells lie in the box from aMin to aMax inclusive
+    /// \brief how many cells lie in the box from aMin to aMax inclusive, or the most that can be counted
     [[nodiscard]] std::uint64_t broadphase_cell_span(const broadphase_cell_key &aMin, const broadphase_cell_key &aMax);
+
+    /// \brief whether two boxes of cells share one. A box that ends before it begins, as a body of negative size has,
+    /// shares none
+    template <typename first_type, typename second_type>
+    [[nodiscard]] bool shares_cells(const first_type &aFirst, const second_type &aSecond) {
+        return std::max(aFirst.min.x, aSecond.min.x) <= std::min(aFirst.max.x, aSecond.max.x)
+            && std::max(aFirst.min.y, aSecond.min.y) <= std::min(aFirst.max.y, aSecond.max.y)
+            && std::max(aFirst.min.z, aSecond.min.z) <= std::min(aFirst.max.z, aSecond.max.z);
+    }
 
     /// \brief the rows a single query has already reported; clearing is constant time
     class impl_row_set final {
@@ -111,6 +120,37 @@ namespace gdk::collisions {
         void visit_along_ray(const vector3_type &aOrigin, const vector3_type &aDirection,
             const floating_point_type aMaxDistance, impl_row_set &aSeen, visit_type &&aVisit) const;
 
+        /// \brief whether visit_along_ray would come to aRow, which the ray hits at aDistance, however few other rows it
+        /// hits before; false when that takes a walk to tell
+        [[nodiscard]] bool surely_visits_along_ray(const std::uint32_t aRow, const vector3_type &aOrigin,
+            const vector3_type &aDirection, const floating_point_type aMaxDistance,
+            const floating_point_type aDistance) const;
+
+        /// \brief bounds and the cells they cover
+        struct reach final {
+            bounds extent;
+            broadphase_cell_key min{0, 0, 0};
+            broadphase_cell_key max{0, 0, 0};
+            bool finite = false;
+        };
+
+        [[nodiscard]] reach reach_of(const bounds &aBounds) const;
+
+        //! what holds every binned row visit_overlapping would come to, but for rounding
+        [[nodiscard]] bounds cells_of(const reach &aReach) const;
+
+        //! whether visit_overlapping would come to aRow
+        [[nodiscard]] bool visits_overlapping(const std::uint32_t aRow, const reach &aReach) const {
+            const auto &placement = m_Placements[aRow];
+
+            if (placement.unbinned) return bounds_overlap(placement.extent, aReach.extent);
+
+            return aReach.finite && shares_cells(placement, aReach);
+        }
+
+        /// \brief put rows visit_overlapping would come to in the order it would
+        void order_as_visited(const reach &aReach, std::vector<std::uint32_t> &aRows) const;
+
     private:
         using cell_key = broadphase_cell_key;
 
@@ -120,7 +160,17 @@ namespace gdk::collisions {
             cell_key max{0, 0, 0};
             bool unbinned = false;
             bool present = false;
+
+            //! where in m_Unbinned
+            std::uint32_t at = 0;
         };
+
+        //! how many cells visit_along_ray may step through
+        [[nodiscard]] static std::uint64_t steps_between(const cell_key &aFirst, const cell_key &aLast) {
+            return static_cast<std::uint64_t>(std::abs(static_cast<std::int64_t>(aLast.x) - aFirst.x))
+                + static_cast<std::uint64_t>(std::abs(static_cast<std::int64_t>(aLast.y) - aFirst.y))
+                + static_cast<std::uint64_t>(std::abs(static_cast<std::int64_t>(aLast.z) - aFirst.z)) + 3;
+        }
 
         [[nodiscard]] cell_key cell_coord(const vector3_type &aValue) const {
             return broadphase_cell_coord(m_CellSize, aValue);
@@ -179,9 +229,7 @@ namespace gdk::collisions {
         const auto first = cell_coord(aOrigin);
         const auto last = cell_coord(tip);
 
-        const auto steps = static_cast<std::uint64_t>(std::abs(static_cast<std::int64_t>(last.x) - first.x))
-            + static_cast<std::uint64_t>(std::abs(static_cast<std::int64_t>(last.y) - first.y))
-            + static_cast<std::uint64_t>(std::abs(static_cast<std::int64_t>(last.z) - first.z)) + 3;
+        const auto steps = steps_between(first, last);
 
         if (steps > m_Cells.size()) {
             for_each_cell(reach, [&](const std::vector<std::uint32_t> &aRows) {

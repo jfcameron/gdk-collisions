@@ -17,17 +17,12 @@ impl_collision_event_tracker::impl_collision_event_tracker(observer_type aCollis
 void impl_collision_event_tracker::record(contact_collection_type &aInto, const impl_collider_ptr_type &aA,
     const impl_collider_ptr_type &aB, const vector3_type &aNormal,
     const vector3_type &aPoint, const floating_point_type aPenetration) {
-    auto low = aA;
-    auto high = aB;
-    auto normal = aNormal;
+    const auto swapped = aB->id() < aA->id();
+    const auto &low = swapped ? aB : aA;
+    const auto &high = swapped ? aA : aB;
 
-    if (high->id() < low->id()) {
-        std::swap(low, high);
-        normal = normal * -1.0f;
-    }
-
-    aInto.push_back(tracked_contact{contact_key{low->id(), high->id()}, low, high, normal, aPoint,
-        aPenetration});
+    aInto.push_back(tracked_contact{contact_key{low->id(), high->id()}, low, high,
+        swapped ? aNormal * -1.0f : aNormal, aPoint, aPenetration});
 }
 
 void impl_collision_event_tracker::prepare(contact_collection_type &aContacts) {

@@ -20,7 +20,7 @@ if (GDKCOLLISIONS_BENCH_PROFILE)
     target_compile_definitions(gdkcollisions_bench_objects PUBLIC GDK_COLLISION_PROFILE)
 endif()
 
-foreach (_gdkcollisions_bench bench grid)
+foreach (_gdkcollisions_bench bench grid query)
     add_executable(gdkcollisions_${_gdkcollisions_bench} "${CMAKE_CURRENT_LIST_DIR}/${_gdkcollisions_bench}.cpp")
 
     target_link_libraries(gdkcollisions_${_gdkcollisions_bench} PRIVATE gdkcollisions_bench_objects Threads::Threads)

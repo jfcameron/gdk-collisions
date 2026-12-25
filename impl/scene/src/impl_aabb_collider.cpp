@@ -19,6 +19,7 @@ impl_aabb_collider::impl_aabb_collider(const scene_policy &aPolicy,
 
 void impl_aabb_collider::set_half_extents(const vector3_type &aHalfExtents) {
     primary_part().size = aHalfExtents;
+    bounds_changed();
 }
 
 vector3_type impl_aabb_collider::half_extents() const {

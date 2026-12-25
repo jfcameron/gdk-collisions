@@ -231,8 +231,12 @@ TEST_CASE("gdk::scene settles a capsule driven into a mesh", "[gdk::collision]")
 TEST_CASE("gdk::collisions::response_handlers collide_and_slide keeps its speed in a corner",
     "[gdk::collision]")
 {
-    const auto rescaling = worst_step_when_settled({-4, -4, -4}, 0.02f,
-        response_handlers::slide_preserving_speed());
+    // at any one speed of turning, rounding can let it settle all the same
+    floating_point_type rescaling = 0;
+
+    for (int i = 0; i < 40; ++i) rescaling = std::max(rescaling, worst_step_when_settled({-4, -4, -4}, 0.02f + 0.0002f * i,
+        response_handlers::slide_preserving_speed()));
+
     const auto projecting = worst_step_when_settled({-4, -4, -4}, 0.02f, response_handlers::slide_projecting());
 
     REQUIRE(projecting < 0.03f);

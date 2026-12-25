@@ -6,6 +6,8 @@
 #include <gdk/collisions/impl_std_tuning.h>
 #include <gdk/collisions/impl_shape.h>
 
+#include <algorithm>
+
 namespace gdk::collisions {
     /// \brief closest points, frames and placements shared by contact generation and scene queries
     namespace geometry {
@@ -50,11 +52,50 @@ namespace gdk::collisions {
         /// \brief the interior segment of a shape at a position. Non-capsules degenerate to a point.
         [[nodiscard]] segment segment_of(const shape_type &aShape, const shape_kinematics &aKinematics);
 
-        [[nodiscard]] floating_point_type clamp01(const floating_point_type aValue);
+        [[nodiscard]] inline floating_point_type clamp01(const floating_point_type aValue) {
+            return std::max(0.0f, std::min(1.0f, aValue));
+        }
 
         /// from Real-Time Collision Detection by Christer Ericson, published by Morgan Kaufmann Publishers, © 2005 Elsevier Inc
-        [[nodiscard]] closest_points closest_points_between_segments(const segment &aFirst,
-            const segment &aSecond, const impl_std_tuning &aPolicy);
+        // inline because the segments are often made just before: storing them and reading them back took longer than this does
+        [[nodiscard]] inline closest_points closest_points_between_segments(const segment &aFirst,
+            const segment &aSecond, const impl_std_tuning &aPolicy) {
+            const auto d1 = aFirst.b - aFirst.a;
+            const auto d2 = aSecond.b - aSecond.a;
+            const auto r = aFirst.a - aSecond.a;
+
+            const auto a = d1.dot_product(d1);
+            const auto e = d2.dot_product(d2);
+            const auto f = d2.dot_product(r);
+            const auto epsilon = aPolicy.NORMALIZATION_THRESHOLD;
+
+            floating_point_type s = 0;
+            floating_point_type t = 0;
+
+            if (a <= epsilon && e <= epsilon) {
+            }
+            else if (a <= epsilon) {
+                t = clamp01(f / e);
+            }
+            else {
+                const auto c = d1.dot_product(r);
+                if (e <= epsilon) {
+                    s = clamp01(-c / a);
+                }
+                else {
+                    const auto b = d1.dot_product(d2);
+                    const auto denominator = a * e - b * b;
+
+                    s = denominator != 0.0f ? clamp01((b * f - c * e) / denominator) : 0.0f;
+                    t = (b * s + f) / e;
+
+                    if (t < 0.0f) { t = 0.0f; s = clamp01(-c / a); }
+                    else if (t > 1.0f) { t = 1.0f; s = clamp01((b - c) / a); }
+                }
+            }
+
+            return closest_points{aFirst.a + d1 * s, aSecond.a + d2 * t};
+        }
 
         [[nodiscard]] triangle_points world_triangle(const triangle_shape &aTriangle,
             const shape_kinematics &aKinematics);

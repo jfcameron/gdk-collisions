@@ -4,7 +4,7 @@
 #include <gdk/collisions/scene.h>
 #include <gdk/collisions/std_kernels.h>
 #include <gdk/collisions/impl_collider.h>
-#include <gdk/collisions/impl_mover_grid.h>
+#include <gdk/collisions/impl_mover_tree.h>
 #include <gdk/collisions/impl_static_grid.h>
 #include <gdk/collisions/sphere_collider.h>
 
@@ -247,10 +247,10 @@ namespace {
         return costs;
     }
 
-    [[nodiscard]] rebuild_costs measure_mover_grid(const field &aField,
+    [[nodiscard]] rebuild_costs measure_mover_tree(const field &aField,
         const body_order aOrder = body_order::creation) {
         const std_kernels_policy policy;
-        impl_mover_grid grid(policy);
+        impl_mover_tree tree(policy);
 
         const auto rows = ordered_rows(aField, aOrder);
 
@@ -259,13 +259,13 @@ namespace {
         std::vector<bounds> reaches(aField.size());
         std::vector<bounds> standing(aField.size());
 
-        for (const auto row : rows) grid.add(row, aField.swept(row), aField.bodies[row]->world_bounds());
-        grid.build();
+        tree.reset(aField.size());
+        for (const auto row : rows) tree.place(row, aField.swept(row), aField.bodies[row]->world_bounds());
+        tree.build();
 
         for (int frame = 0; frame < MEASURED_FRAMES; ++frame) {
             const auto clearStart = clock_type::now();
-            grid.clear();
-            grid.reserve(aField.size());
+            tree.reset(aField.size());
             costs.clear += milliseconds_since(clearStart);
 
             const auto boundsStart = clock_type::now();
@@ -276,8 +276,8 @@ namespace {
             costs.bounds += milliseconds_since(boundsStart);
 
             const auto insertStart = clock_type::now();
-            for (const auto row : rows) grid.add(row, reaches[row], standing[row]);
-            grid.build();
+            for (const auto row : rows) tree.place(row, reaches[row], standing[row]);
+            tree.build();
             costs.insert += milliseconds_since(insertStart);
         }
 
@@ -289,14 +289,14 @@ namespace {
 
     [[nodiscard]] double measure_queries(const field &aField, const body_order aOrder) {
         const std_kernels_policy policy;
-        impl_mover_grid grid(policy);
+        impl_mover_tree tree(policy);
 
         const auto rows = ordered_rows(aField, aOrder);
 
-        for (const auto row : rows) grid.add(row, aField.swept(row), aField.bodies[row]->world_bounds());
-        grid.build();
+        tree.reset(aField.size());
+        for (const auto row : rows) tree.place(row, aField.swept(row), aField.bodies[row]->world_bounds());
+        tree.build();
 
-        impl_row_set seen;
         std::vector<std::uint32_t> met;
 
         double total = 0;
@@ -306,9 +306,8 @@ namespace {
             const auto start = clock_type::now();
 
             for (const auto row : rows) {
-                seen.clear();
                 met.clear();
-                grid.gather(aField.swept(row), row, seen, met);
+                tree.gather(aField.swept(row), row, met);
                 found += met.size();
             }
 
@@ -386,7 +385,7 @@ int main() {
         };
 
         for (const auto &order : orders) {
-            const auto costs = measure_mover_grid(scene, order.second);
+            const auto costs = measure_mover_tree(scene, order.second);
 
             std::printf("| %zu | %.2f %s | %s | %.1f | %.1f |\n",
                 scene.bodies.size(), configuration.spacing, configuration.description, order.first,
@@ -405,7 +404,7 @@ int main() {
 
         const std::pair<const char *, rebuild_costs> runs[] = {
             {"static", measure_static_grid(scene)},
-            {"mover", measure_mover_grid(scene)},
+            {"mover", measure_mover_tree(scene)},
         };
 
         for (const auto &run : runs) {

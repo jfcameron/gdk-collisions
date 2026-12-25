@@ -12,6 +12,7 @@ impl_obb_collider::impl_obb_collider(const scene_policy &aPolicy,
 
 void impl_obb_collider::set_half_extents(const vector3_type &aHalfExtents) {
     primary_part().size = aHalfExtents;
+    bounds_changed();
 }
 
 vector3_type impl_obb_collider::half_extents() const {

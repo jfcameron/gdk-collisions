@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -32,6 +33,101 @@ TEST_CASE("gdk::scene vertical rays retain precision on thin triangles", "[gdk::
             REQUIRE(hit->normal.y * side > 0);
             REQUIRE(hit->normal.length() == Approx(1.0f).margin(0.00001f));
         }
+}
+
+TEST_CASE("gdk::scene a ray that strikes something small gives a normal as long as any other", "[gdk::collision][raycast]")
+{
+    const auto size = GENERATE(0.03f, 0.001f, 0.0001f);
+    INFO("size " << size);
+
+    fixture f;
+
+    const auto require_struck = [&](const vector3_type &aOrigin, const vector3_type &aDirection, const vector3_type &aNormal) {
+        const auto hit = f.scene->raycast(aOrigin, aDirection, 10);
+
+        REQUIRE(hit);
+        require_vector_near(hit->normal, aNormal, 1e-3f);
+        REQUIRE(hit->normal.length() == Approx(1).margin(1e-5f));
+    };
+
+    SECTION("a mesh")
+    {
+        const auto pMesh = f.scene->make_static_mesh_collider(matrix4x4_type::identity, make_quad_mesh(size / 2));
+        const auto at = vector3_type{size / 8, 0, size / 5};
+
+        for (const auto side : {-1.0f, 1.0f}) {
+            require_struck(at + vector3_type{0, side, 0}, {0, -side, 0}, {0, side, 0});
+            require_struck(at + vector3_type{0.5f, side, 0.25f}, {-0.5f, -side, -0.25f}, {0, side, 0});
+        }
+    }
+
+    SECTION("a heightfield")
+    {
+        const auto pField = f.scene->make_static_heightfield_collider(matrix4x4_type::identity,
+            make_heightfield_data(3, 3, std::vector<floating_point_type>(9, 0), {size, size}));
+
+        require_struck({size / 8 + 0.5f, 1, size / 5}, {-0.5f, -1, 0}, {0, 1, 0});
+    }
+
+    SECTION("a sphere")
+    {
+        const auto pSphere = f.scene->make_static_sphere_collider(matrix4x4_type::identity, size);
+
+        require_struck({-1, 0, 0}, {1, 0, 0}, {-1, 0, 0});
+    }
+
+    SECTION("a capsule")
+    {
+        const auto pCapsule = f.scene->make_static_capsule_collider(matrix4x4_type::identity, size, 1);
+
+        require_struck({-1, 0.5f, 0}, {1, 0, 0}, {-1, 0, 0});
+    }
+}
+
+TEST_CASE("gdk::scene a ray that strikes a sphere too small for its distance from the origin gives a normal",
+    "[gdk::collision][raycast]")
+{
+    fixture f;
+    const auto pSphere = f.scene->make_static_sphere_collider(placed_at({1000, 0, 0}), 1e-6f);
+
+    const auto hit = f.scene->raycast({990, 0, 0}, {1, 0, 0}, 20);
+
+    REQUIRE(hit);
+    require_vector_near(hit->normal, {-1, 0, 0}, 1e-5f);
+}
+
+TEST_CASE("gdk::scene a direction means the same however short or long it is", "[gdk::collision][raycast]")
+{
+    fixture f;
+    const auto pWall = f.scene->make_static_aabb_collider(placed_at({5, 0, 0}), {1, 10, 10});
+
+    const vector3_type along{0.8f, 0.6f, 0};
+    const capsule body{vector3_type::zero, 0.5f, 0.5f};
+
+    const auto ray = f.scene->raycast(vector3_type::zero, along, 10);
+    const auto sweep = f.scene->sweep(body, along, 10);
+
+    REQUIRE(ray);
+    REQUIRE(sweep);
+
+    // a float is too small for the squares of 1e-30 and too large for those of 1e25
+    for (const auto length : {0.01f, 0.0009f, 1e-6f, 1e-20f, 1e-30f, 1e-37f, 1e25f}) {
+        INFO("length " << length);
+
+        const auto shortRay = f.scene->raycast(vector3_type::zero, along * length, 10);
+        const auto shortSweep = f.scene->sweep(body, along * length, 10);
+
+        REQUIRE(shortRay);
+        REQUIRE(shortRay->distance == Approx(ray->distance).margin(1e-5f));
+        require_vector_near(shortRay->point, ray->point, 1e-5f);
+
+        REQUIRE(shortSweep);
+        REQUIRE(shortSweep->distance == Approx(sweep->distance).margin(1e-5f));
+        require_vector_near(shortSweep->point, sweep->point, 1e-5f);
+    }
+
+    REQUIRE_FALSE(f.scene->raycast(vector3_type::zero, vector3_type::zero, 10));
+    REQUIRE_FALSE(f.scene->sweep(body, vector3_type::zero, 10));
 }
 
 TEST_CASE("gdk::scene raycast finds the nearest collider", "[gdk::collision]")
@@ -917,6 +1013,40 @@ TEST_CASE("gdk::scene walks a long ray cell by cell", "[gdk::collision]")
         REQUIRE(behind.has_value());
         REQUIRE(behind->collider.get() == pFar.get());
     }
+}
+
+TEST_CASE("gdk::scene sees a thin cylinder standing through a triangle, however far out", "[gdk::collision]")
+{
+    std::mt19937 random(4);
+    const auto between = [&](const floating_point_type aLow, const floating_point_type aHigh) {
+        return aLow + (aHigh - aLow) * (static_cast<floating_point_type>(random() >> 8) / 16777216.0f);
+    };
+
+    for (const auto distance : {0.0f, 500.0f, 5000.0f})
+        for (const bool placed : {false, true}) {
+            INFO(distance << " out" << (placed ? ", placed there" : ""));
+
+            auto missed = 0, touched = 0;
+
+            for (int each = 0; each < 300; ++each) {
+                const vector3_type centre{distance + between(-9, 9), between(-9, 9), -distance + between(-9, 9)};
+                const auto size = between(0.3f, 2);
+
+                std::vector<vector3_type> corners{{-size, between(-0.2f, 0.2f), -size}, {between(-size, size), 0, size},
+                    {size, between(-0.2f, 0.2f), -size}};
+                if (!placed) for (auto &corner : corners) corner = corner + centre;
+
+                fixture f;
+                const auto pMesh = f.scene->make_static_mesh_collider(placed_at(placed ? centre : vector3_type::zero),
+                    make_mesh_data(corners, {0, 1, 2}));
+
+                missed += !f.scene->overlaps_static(upright_cylinder{centre + vector3_type{0, -1, -size / 2}, 2, 0.01f});
+                touched += f.scene->overlaps_static(upright_cylinder{centre + vector3_type{0, -1, size * 1.1f}, 2, 0.01f});
+            }
+
+            CHECK(missed == 0);
+            CHECK(touched == 0);
+        }
 }
 
 TEST_CASE("gdk::scene sees spheres and capsules against a long thin parallelepiped", "[gdk::collision]")

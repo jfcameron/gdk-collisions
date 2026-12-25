@@ -31,6 +31,100 @@ namespace {
         return face;
     }
 
+    enum class triangle_part { a, b, c, ab, bc, ca, face };
+
+    template <typename component_type>
+    struct triangle_nearest final {
+        gdk::math::vector3<component_type> point;
+        triangle_part part;
+
+        /// \brief 0 unless rounding could have chosen the part, else how much rounding there was, as a squared
+        /// parallelogram area
+        component_type doubt = 0;
+
+        /// \brief whether rounding could have put the point anywhere on the part
+        bool unusable = false;
+    };
+
+    template <typename component_type>
+    [[nodiscard]] triangle_nearest<component_type> nearest_on_triangle(const triangle_points &aTriangle,
+        const vector3_type &aPoint) {
+        using vector = gdk::math::vector3<component_type>;
+
+        const auto widened = [](const vector3_type &aVector) { return vector{aVector.x, aVector.y, aVector.z}; };
+        const auto size_of = [](const vector &aVector) {
+            return std::abs(aVector.x) + std::abs(aVector.y) + std::abs(aVector.z);
+        };
+
+        const auto a = widened(aTriangle.a), b = widened(aTriangle.b), c = widened(aTriangle.c), p = widened(aPoint);
+
+        const auto ab = b - a;
+        const auto ac = c - a;
+        const auto ap = p - a;
+
+        const auto d1 = ab.dot_product(ap);
+        const auto d2 = ac.dot_product(ap);
+        if (d1 <= 0 && d2 <= 0) return {a, triangle_part::a};
+
+        const auto bp = p - b;
+        const auto d3 = ab.dot_product(bp);
+        const auto d4 = ac.dot_product(bp);
+        if (d3 >= 0 && d4 <= d3) return {b, triangle_part::b};
+
+        constexpr component_type ROUNDING_UNITS = 8;
+        const auto reach = size_of(ap) + size_of(ab);
+        const auto rounding = ROUNDING_UNITS * std::numeric_limits<component_type>::epsilon()
+            * size_of(ab) * size_of(ac) * reach * reach;
+
+        const auto vc = d1 * d4 - d3 * d2;
+        auto doubt = std::abs(vc) <= rounding ? rounding : component_type{0};
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) return {a + ab * (d1 / (d1 - d3)), triangle_part::ab, doubt, d1 == d3};
+
+        const auto cp = p - c;
+        const auto d5 = ab.dot_product(cp);
+        const auto d6 = ac.dot_product(cp);
+        if (d6 >= 0 && d5 <= d6) return {c, triangle_part::c, doubt};
+
+        const auto vb = d5 * d2 - d1 * d6;
+        if (std::abs(vb) <= rounding) doubt = rounding;
+        if (vb <= 0 && d2 >= 0 && d6 <= 0) return {a + ac * (d2 / (d2 - d6)), triangle_part::ca, doubt, d2 == d6};
+
+        const auto va = d3 * d6 - d5 * d4;
+        if (std::abs(va) <= rounding) doubt = rounding;
+        if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+            const auto length = (d4 - d3) + (d5 - d6);
+            return {b + (c - b) * ((d4 - d3) / length), triangle_part::bc, doubt, length == 0};
+        }
+
+        const auto sum = va + vb + vc;
+        const auto denominator = 1 / sum;
+        return {a + ab * (vb * denominator) + ac * (vc * denominator), triangle_part::face, doubt, !(sum > rounding)};
+    }
+
+    /// \brief the square of twice the triangle's area
+    [[nodiscard]] double square_of(const triangle_points &aTriangle) {
+        const auto &[a, b, c] = aTriangle;
+        const gdk::math::vector3<double> ab{double{b.x} - a.x, double{b.y} - a.y, double{b.z} - a.z},
+            ac{double{c.x} - a.x, double{c.y} - a.y, double{c.z} - a.z};
+
+        return ab.cross_product(ac).length_squared();
+    }
+
+    /// \brief for a triangle whose corners are in line
+    [[nodiscard]] vector3_type nearest_on_edges(const triangle_points &aTriangle, const vector3_type &aPoint) {
+        auto nearest = aTriangle.a;
+
+        for (const auto &edge : {segment{aTriangle.a, aTriangle.b}, segment{aTriangle.b, aTriangle.c},
+            segment{aTriangle.c, aTriangle.a}}) {
+            const auto along = edge.b - edge.a;
+            const auto square = along.length_squared();
+            const auto point = square > 0 ? edge.a + along * clamp01((aPoint - edge.a).dot_product(along) / square) : edge.a;
+
+            if ((point - aPoint).length_squared() < (nearest - aPoint).length_squared()) nearest = point;
+        }
+
+        return nearest;
+    }
 }
 
 namespace gdk::collisions::geometry {
@@ -55,49 +149,6 @@ namespace gdk::collisions::geometry {
         }, aShape);
     }
 
-    floating_point_type clamp01(const floating_point_type aValue) {
-        return std::max(0.0f, std::min(1.0f, aValue));
-    }
-
-    closest_points closest_points_between_segments(const segment &aFirst,
-        const segment &aSecond, const impl_std_tuning &aPolicy) {
-        const auto d1 = aFirst.b - aFirst.a;
-        const auto d2 = aSecond.b - aSecond.a;
-        const auto r = aFirst.a - aSecond.a;
-
-        const auto a = d1.dot_product(d1);
-        const auto e = d2.dot_product(d2);
-        const auto f = d2.dot_product(r);
-        const auto epsilon = aPolicy.NORMALIZATION_THRESHOLD;
-
-        floating_point_type s = 0;
-        floating_point_type t = 0;
-
-        if (a <= epsilon && e <= epsilon) {
-        }
-        else if (a <= epsilon) {
-            t = clamp01(f / e);
-        }
-        else {
-            const auto c = d1.dot_product(r);
-            if (e <= epsilon) {
-                s = clamp01(-c / a);
-            }
-            else {
-                const auto b = d1.dot_product(d2);
-                const auto denominator = a * e - b * b;
-
-                s = denominator != 0.0f ? clamp01((b * f - c * e) / denominator) : 0.0f;
-                t = (b * s + f) / e;
-
-                if (t < 0.0f) { t = 0.0f; s = clamp01(-c / a); }
-                else if (t > 1.0f) { t = 1.0f; s = clamp01((b - c) / a); }
-            }
-        }
-
-        return closest_points{aFirst.a + d1 * s, aSecond.a + d2 * t};
-    }
-
     triangle_points world_triangle(const triangle_shape &aTriangle,
         const shape_kinematics &aKinematics) {
         return triangle_points{
@@ -108,36 +159,30 @@ namespace gdk::collisions::geometry {
 
     vector3_type closest_point_on_triangle(const triangle_points &aTriangle,
         const vector3_type &aPoint) {
-        const auto ab = aTriangle.b - aTriangle.a;
-        const auto ac = aTriangle.c - aTriangle.a;
-        const auto ap = aPoint - aTriangle.a;
+        const auto quick = nearest_on_triangle<floating_point_type>(aTriangle, aPoint);
+        if (quick.doubt == 0 && !quick.unusable) return quick.point;
 
-        const auto d1 = ab.dot_product(ap);
-        const auto d2 = ac.dot_product(ap);
-        if (d1 <= 0.0f && d2 <= 0.0f) return aTriangle.a;
+        // Where parts meet, a wrong choice is as near as the right one, unless the triangle is a sliver: there it
+        // can be anywhere along it, or no number at all, and a compiler that contracts multiplies and adds chooses
+        // otherwise than one that does not.
+        constexpr double SLIVER = 64;
 
-        const auto bp = aPoint - aTriangle.b;
-        const auto d3 = ab.dot_product(bp);
-        const auto d4 = ac.dot_product(bp);
-        if (d3 >= 0.0f && d4 <= d3) return aTriangle.b;
+        if (!quick.unusable && square_of(aTriangle) > SLIVER * quick.doubt) return quick.point;
 
-        const auto vc = d1 * d4 - d3 * d2;
-        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return aTriangle.a + ab * (d1 / (d1 - d3));
+        const auto precise = nearest_on_triangle<double>(aTriangle, aPoint);
 
-        const auto cp = aPoint - aTriangle.c;
-        const auto d5 = ab.dot_product(cp);
-        const auto d6 = ac.dot_product(cp);
-        if (d6 >= 0.0f && d5 <= d6) return aTriangle.c;
+        const auto settled = precise.unusable ? nearest_on_edges(aTriangle, aPoint)
+            : vector3_type{static_cast<floating_point_type>(precise.point.x),
+                static_cast<floating_point_type>(precise.point.y), static_cast<floating_point_type>(precise.point.z)};
 
-        const auto vb = d5 * d2 - d1 * d6;
-        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return aTriangle.a + ac * (d2 / (d2 - d6));
+        // a point on the rim that is as near is as good
+        const auto spare = 8 * std::numeric_limits<floating_point_type>::epsilon()
+            * std::max({std::abs(aPoint.x), std::abs(aPoint.y), std::abs(aPoint.z)});
 
-        const auto va = d3 * d6 - d5 * d4;
-        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
-            return aTriangle.b + (aTriangle.c - aTriangle.b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        const auto keep = !quick.unusable && (quick.part == precise.part || (quick.part != triangle_part::face
+            && (quick.point - aPoint).length() <= (settled - aPoint).length() + spare));
 
-        const auto denominator = 1.0f / (va + vb + vc);
-        return aTriangle.a + ab * (vb * denominator) + ac * (vc * denominator);
+        return keep ? quick.point : settled;
     }
 
     closest_points closest_points_segment_triangle(const segment &aSegment,
@@ -154,7 +199,7 @@ namespace gdk::collisions::geometry {
         };
 
         consider(aSegment.a, closest_point_on_triangle(aTriangle, aSegment.a));
-        consider(aSegment.b, closest_point_on_triangle(aTriangle, aSegment.b));
+        if (!(aSegment.a == aSegment.b)) consider(aSegment.b, closest_point_on_triangle(aTriangle, aSegment.b));
 
         const segment edges[3] = {
             segment{aTriangle.a, aTriangle.b},
@@ -189,7 +234,7 @@ namespace gdk::collisions::geometry {
         std::array<floating_point_type, 2 + 6> candidates{};
         std::size_t candidateCount = 0;
         candidates[candidateCount++] = 0;
-        candidates[candidateCount++] = 1;
+        if (!(aSegment.a == aSegment.b)) candidates[candidateCount++] = 1;
 
         const auto add_crossing = [&](const floating_point_type aStart,
             const floating_point_type aDelta, const floating_point_type aPlane) {

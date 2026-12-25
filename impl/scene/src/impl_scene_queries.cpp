@@ -1,6 +1,8 @@
 // © Joseph Cameron - MIT License
 
+#include <gdk/collisions/impl_direction.h>
 #include <gdk/collisions/impl_scene.h>
+#include <gdk/collisions/impl_thread_kept.h>
 
 #include <utility>
 
@@ -48,18 +50,18 @@ std::vector<contact> impl_scene::do_contacts_for(const collider &aCollider) cons
     return collect_contacts(m_Events, &aCollider);
 }
 
-impl_scene::query_movers impl_scene::movers_for_query(const bool aStaticOnly) const {
-    query_movers movers;
+impl_scene::query_movers::query_movers(const bool aStaticOnly, const impl_mover_index &aIndex,
+    const bounds_path &aPath, const floating_point_type aDistance)
+: table([]() -> body_table & {
+    thread_local impl_thread_kept<body_table> kept;
+    return kept.get();
+}()) {
+    if (aStaticOnly) return;
 
-    if (!aStaticOnly)
-        for (const auto &weak : m_DynamicColliders)
-            if (auto pBody = weak.lock()) {
-                append_row(movers.table, *pBody,
-                    pBody->is_kinematic() ? body_motion::kinematic : body_motion::dynamic, false);
-                movers.owners.push_back(std::move(pBody));
-            }
+    owners = aIndex.reached_by(aPath, aDistance);
 
-    return movers;
+    for (const auto &pBody : owners)
+        append_row(table, *pBody, pBody->is_kinematic() ? body_motion::kinematic : body_motion::dynamic, false);
 }
 
 std::vector<collider_id_type> impl_scene::ignored_by_query(const collider *const pIgnore) const {
@@ -79,10 +81,11 @@ const_collider_ptr_type impl_scene::collider_answering(const body_ref &aBody, co
 std::optional<raycast_hit> impl_scene::do_raycast(const vector3_type &aOrigin, const vector3_type &aDirection,
     const floating_point_type aMaxDistance, const collider *const pIgnore, const bool aStaticOnly,
     const collision_layers_type aLayers) const {
-    const auto direction = aDirection.normal();
+    const auto direction = impl_direction(aDirection);
     if (direction.is_effectively_zero() || aMaxDistance <= 0.0f) return std::nullopt;
 
-    const auto movers = movers_for_query(aStaticOnly);
+    const query_movers movers(aStaticOnly, *m_MoverIndex, bounds_path(aOrigin, direction, vector3_type::zero, 0),
+        aMaxDistance);
     const auto ignore = ignored_by_query(pIgnore);
 
     ray_query query;
@@ -111,15 +114,17 @@ std::optional<raycast_hit> impl_scene::do_raycast(const vector3_type &aOrigin, c
 std::optional<sweep_hit> impl_scene::do_sweep(const capsule &aShape, const vector3_type &aDirection,
     const floating_point_type aMaxDistance, const collider *const pIgnore, const bool aStaticOnly,
     const collision_layers_type aLayers) const {
-    const auto direction = aDirection.normal();
+    const auto direction = impl_direction(aDirection);
     if (direction.is_effectively_zero() || aMaxDistance <= 0.0f) return std::nullopt;
     if (aShape.radius <= 0.0f || aShape.half_height < 0.0f) return std::nullopt;
 
-    const auto movers = movers_for_query(aStaticOnly);
-    const auto ignore = ignored_by_query(pIgnore);
-
     auto shape = aShape;
     shape.rotation = aShape.rotation.normalized();
+
+    const query_movers movers(aStaticOnly, *m_MoverIndex, bounds_path(shape.centre, direction,
+        shape_extents(capsule_shape{shape.radius, shape.half_height}, shape.rotation),
+        TOUCH_SLACK + 2 * m_Rules.penetration_depth_epsilon), aMaxDistance);
+    const auto ignore = ignored_by_query(pIgnore);
 
     sweep_query query;
     query.direction = direction;

@@ -63,6 +63,9 @@ include(CMakePackageConfigHelpers)
 
 set(GDKCOLLISIONS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/exception.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/impl_bounds_index.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/impl_bounds_tree.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/impl_box_fit.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/impl_heightfield_data.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/impl_mesh_data.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/impl_shape.cpp"
@@ -74,6 +77,7 @@ set(GDKCOLLISIONS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_compound_collider.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_heightfield_collider.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_mesh_collider.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_mover_index.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_obb_collider.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_plane_collider.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_scene.cpp"
@@ -82,7 +86,7 @@ set(GDKCOLLISIONS_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_scene_step.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/scene/src/impl_sphere_collider.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/kernels/null/src/null_kernels.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/impl/kernels/std/src/impl_mover_grid.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/impl/kernels/std/src/impl_mover_tree.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/kernels/std/src/impl_narrow_phase.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/kernels/std/src/impl_shape_geometry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/impl/kernels/std/src/impl_static_grid.cpp"
@@ -120,6 +124,9 @@ target_link_libraries(gdkcollisions
 
 if (MSVC)
     target_compile_options(gdkcollisions PRIVATE /wd4250)
+elseif (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # gcc trusts its own copy of an inline function to leave registers alone, but the linker may keep a copy from a file built differently
+    target_compile_options(gdkcollisions PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-ipa-ra>)
 endif()
 
 add_library(gdkcollisions_implementation INTERFACE)

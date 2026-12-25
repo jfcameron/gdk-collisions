@@ -2,9 +2,12 @@
 
 #include "scene_fixture.h"
 
+#include <gdk/collisions/impl_shape_geometry.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -12,6 +15,49 @@
 
 using namespace gdk::collisions;
 using namespace gdk::collisions::scene_testing;
+
+TEST_CASE("the nearest point of a sliver triangle is on it and no farther than its edges", "[gdk::collision][slope_seam]")
+{
+    using precise = gdk::math::vector3<double>;
+
+    const auto width = GENERATE(0.f, .000001f, .0001f, .01f, 1.f);
+
+    std::mt19937 random(3);
+    const auto within = [&](const floating_point_type aReach) {
+        const auto one = [&] { return aReach * (static_cast<floating_point_type>(random() >> 8) / 8388608.0f - 1); };
+        const auto x = one(), y = one(), z = one();
+        return vector3_type{x, y, z};
+    };
+    const auto distance_to_edge = [](const precise &aPoint, const precise &aFrom, const precise &aTo) {
+        const auto along = aTo - aFrom;
+        const auto square = along.length_squared();
+        const auto t = square > 0 ? std::clamp((aPoint - aFrom).dot_product(along) / square, 0.0, 1.0) : 0.0;
+        return (aPoint - aFrom - along * t).length();
+    };
+    const auto precisely = [](const vector3_type &aPoint) { return precise{aPoint.x, aPoint.y, aPoint.z}; };
+
+    auto wrong = 0;
+
+    for (int i = 0; i < 20000; ++i) {
+        const auto a = within(20), b = a + within(5);
+        const auto along = static_cast<floating_point_type>(random() % 9) * 0.25f - 0.5f;
+        const auto c = i % 7 == 0 ? b : a + (b - a) * along + within(width);
+        const auto point = a + within(9);
+
+        const auto found = precisely(geometry::closest_point_on_triangle({a, b, c}, point));
+        const auto edges = std::min({distance_to_edge(precisely(point), precisely(a), precisely(b)),
+            distance_to_edge(precisely(point), precisely(b), precisely(c)),
+            distance_to_edge(precisely(point), precisely(c), precisely(a))});
+
+        if (!((precisely(point) - found).length() <= edges + 1e-4)) ++wrong;
+        else if (width < .0001f && !(std::min({distance_to_edge(found, precisely(a), precisely(b)),
+            distance_to_edge(found, precisely(b), precisely(c)), distance_to_edge(found, precisely(c), precisely(a))}) <= 1e-4))
+            ++wrong;
+    }
+
+    CAPTURE(width);
+    REQUIRE(wrong == 0);
+}
 
 TEST_CASE("gdk::scene does not brake a box above a thin steep triangle", "[gdk::collision][slope_seam]")
 {
@@ -50,7 +96,7 @@ TEST_CASE("gdk::scene preserves travel across thin strips of a steep mesh", "[gd
                         std::abs(normal.dot_product(rotation * vector3_type{0, 1, 0})) * extents.y;
     std::vector<vector3_type> vertices;
     std::vector<std::uint32_t> indices;
-    for (const auto limits : {std::pair{-10.f, 0.f}, std::pair{0.f, width}, std::pair{width, 10.f}}) {
+    for (const auto &limits : {std::pair{-10.f, 0.f}, std::pair{0.f, width}, std::pair{width, 10.f}}) {
         const auto base = static_cast<std::uint32_t>(vertices.size());
         vertices.insert(vertices.end(), {{-5, -5 * rise, limits.first},
                                          {5, 5 * rise, limits.first},
@@ -483,4 +529,118 @@ TEST_CASE("gdk::scene lands a falling mesh on a plane", "[gdk::collision]")
 
     REQUIRE(pRaft->transform().translation().y == Approx(0.0f).margin(1e-2f));
     REQUIRE(f.count(event_type::enter) == 1);
+}
+
+TEST_CASE("gdk::scene pushes a capsule a surface is through out of it", "[gdk::collision]")
+{
+    const auto lean = GENERATE(0.f, .5f, 1.f);
+    const auto height = GENERATE(-.45f, -.2f, .2f, .45f);
+
+    // turned as one, so the surface is through the capsule the same way
+    const auto turn = GENERATE(vector3_type{0, 0, 0}, vector3_type{.7f, -1.2f, 2.1f});
+    const auto placing = quaternion_type::from_euler(turn);
+
+    constexpr floating_point_type RADIUS = .1f, HALF_HEIGHT = 1;
+
+    fixture f;
+
+    auto transform = matrix4x4_type::identity;
+    transform.set_rotation(placing);
+    const auto pFloor = f.scene->make_static_mesh_collider(transform, make_quad_mesh(5));
+
+    const auto rotation = quaternion_type::from_euler({0, 0, lean});
+
+    const auto pBody = f.scene->make_capsule_collider(response_handlers::slide_projecting());
+    pBody->set_radius(RADIUS);
+    pBody->set_half_height(HALF_HEIGHT);
+    pBody->set_position(placing * vector3_type{.3f, height, .2f});
+    pBody->set_rotation(placing * rotation);
+
+    f.update(1.f / 60);
+
+    const auto up = placing * vector3_type{0, 1, 0};
+    const auto side = height < 0 ? -1.f : 1.f;
+    const auto reach = std::abs((rotation * vector3_type{0, HALF_HEIGHT, 0}).y) + RADIUS;
+
+    CAPTURE(lean, height, turn.x);
+    REQUIRE(f.scene->contacts_for(*pBody).size() == 1);
+    REQUIRE(pBody->transform().translation().dot_product(up) * side == Approx(reach).margin(1e-4));
+}
+
+TEST_CASE("gdk::scene slides a box over the seams of a flat surface, however it is turned", "[gdk::collision][slope_seam]")
+{
+    const auto width = GENERATE(1.f, .01f, .0001f, .000001f);
+
+    std::vector<vector3_type> vertices;
+    std::vector<std::uint32_t> indices;
+
+    for (const auto z : {-10.f, 0.f, width, 10.f}) {
+        const auto base = static_cast<std::uint32_t>(vertices.size());
+
+        if (base) indices.insert(indices.end(), {base - 2, base, base + 1, base - 2, base + 1, base - 1});
+        vertices.insert(vertices.end(), {{-5, 0, z}, {5, 0, z}});
+    }
+
+    const auto pData = make_mesh_data(vertices, indices);
+
+    std::mt19937 random(7);
+    const auto between = [&](const floating_point_type aLow, const floating_point_type aHigh) {
+        return aLow + (aHigh - aLow) * static_cast<floating_point_type>(random() >> 8) / 16777216.0f;
+    };
+
+    auto held = 0;
+
+    for (int i = 0; i < 200; ++i) {
+        const auto turn = [&] {
+            const auto x = between(-3, 3), y = between(-3, 3), z = between(-3, 3);
+            return quaternion_type::from_euler({x, y, z}).normalized();
+        }();
+        const vector3_type extents{between(.2f, 1), between(.2f, 1), between(.2f, 1.8f)};
+
+        fixture f;
+
+        auto transform = matrix4x4_type::identity;
+        transform.set_rotation(turn);
+        const auto pFloor = f.scene->make_static_mesh_collider(transform, pData);
+
+        const auto pBody = f.scene->make_obb_collider(response_handlers::slide_projecting());
+        pBody->set_half_extents(extents);
+        pBody->set_position(turn * vector3_type{between(-3, 3), extents.y + .000001f, 3});
+        pBody->set_rotation(turn);
+        pBody->set_velocity(turn * vector3_type{0, 0, -80});
+
+        f.update(.05f);
+
+        if (!((turn.inverse_unit() * pBody->resolved_velocity()).z < -79)) ++held;
+    }
+
+    CAPTURE(width);
+    REQUIRE(held == 0);
+}
+
+TEST_CASE("gdk::scene slides a box past the end of a wall it touches the corner of", "[gdk::collision][slope_seam]")
+{
+    // the end of a wall is the edge of one of its triangles, and only a corner of the other
+    const auto flipped = GENERATE(false, true);
+
+    fixture f;
+
+    const std::vector<vector3_type> vertices{{0, 0, 0}, {0, 1, 0}, {3, 1, -2}, {3, 0, -2}};
+    const auto pWall = f.scene->make_static_mesh_collider(matrix4x4_type::identity,
+        flipped ? make_mesh_data(vertices, {0, 1, 2, 0, 2, 3}) : make_mesh_data(vertices, {1, 2, 3, 1, 3, 0}));
+
+    const auto pBody = f.scene->make_obb_collider(response_handlers::slide_projecting());
+    pBody->set_half_extents({.5f, 1, .5f});
+    pBody->set_position({-.5f, .5f, .2f});
+
+    const auto start = pBody->transform().translation();
+
+    for (int frame = 0; frame < 10; ++frame) {
+        pBody->set_velocity({1, 0, 1});
+        f.update(1.f / 60);
+    }
+
+    CAPTURE(flipped);
+    REQUIRE(pBody->transform().translation().z - start.z == Approx(10.f / 60).margin(1e-3));
+    REQUIRE(pBody->transform().translation().x == Approx(start.x).margin(1e-3));
 }

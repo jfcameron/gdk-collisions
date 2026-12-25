@@ -6,6 +6,7 @@
 #include <gdk/collisions/impl_collision_types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <mutex>
 #include <vector>
@@ -30,6 +31,8 @@ namespace gdk::collisions {
 
             try { m_Released.push_back(aId); }
             catch (...) {}
+
+            m_AnyReleased.store(!m_Released.empty(), std::memory_order_release);
         }
 
         /// \brief at most aMost of the ids released and not yet collected, those released first, now set aside until
@@ -41,14 +44,17 @@ namespace gdk::collisions {
 
             std::vector<collider_id_type> released(m_Released.begin(), m_Released.begin() + taken);
             m_Released.erase(m_Released.begin(), m_Released.begin() + taken);
+            m_AnyReleased.store(!m_Released.empty(), std::memory_order_release);
 
             m_Collected.insert(m_Collected.end(), released.begin(), released.end());
 
             return released;
         }
 
-        /// \brief the ids released and not yet collected
+        /// \brief the ids released and not yet collected; takes no lock while there are none
         [[nodiscard]] std::vector<collider_id_type> released() const {
+            if (!m_AnyReleased.load(std::memory_order_acquire)) return {};
+
             std::lock_guard lock(m_Mutex);
 
             return m_Released;
@@ -71,6 +77,7 @@ namespace gdk::collisions {
 
     private:
         mutable std::mutex m_Mutex;
+        std::atomic<bool> m_AnyReleased{false};
 
         collider_id_type m_Next = 0;
 

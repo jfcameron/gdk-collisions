@@ -2,13 +2,15 @@
 
 #include <gdk/collisions/exception.h>
 #include <gdk/collisions/std_kernels.h>
+#include <gdk/collisions/impl_bounds_index.h>
 #include <gdk/collisions/impl_collision_profile.h>
-#include <gdk/collisions/impl_mover_grid.h>
+#include <gdk/collisions/impl_mover_tree.h>
 #include <gdk/collisions/impl_narrow_phase.h>
 #include <gdk/collisions/impl_shape.h>
 #include <gdk/collisions/impl_static_grid.h>
 #include <gdk/collisions/impl_std_queries.h>
 #include <gdk/collisions/impl_std_tuning.h>
+#include <gdk/collisions/impl_thread_kept.h>
 
 #include <jfc/dispatch.h>
 
@@ -16,6 +18,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <tuple>
 
 using namespace gdk::collisions;
 
@@ -62,6 +65,24 @@ namespace {
         }
     }
 
+    [[nodiscard]] std::span<const part_record> parts_of(const body_table &aTable, const std::uint32_t aRow) {
+        return std::span(aTable.parts).subspan(aTable.first_part[aRow], aTable.part_count[aRow]);
+    }
+
+    //! whether any of a body's parts is a mesh or a heightfield
+    [[nodiscard]] bool has_surface(const body_table &aTable, const std::uint32_t aRow) {
+        const auto parts = parts_of(aTable, aRow);
+
+        return std::any_of(parts.begin(), parts.end(), [](const part_record &aPart) { return aPart.surface != NO_SURFACE; });
+    }
+
+    //! whether a query for colliders on aLayers, but none of aIgnore, asks about a body
+    [[nodiscard]] bool is_asked_about(const body_table &aTable, const std::uint32_t aRow,
+        const collision_layers_type aLayers, const std::span<const collider_id_type> aIgnore) {
+        return aTable.live[aRow] && !aTable.trigger[aRow] && (aTable.on[aRow] & aLayers) != 0
+            && std::find(aIgnore.begin(), aIgnore.end(), aTable.id[aRow]) == aIgnore.end();
+    }
+
     [[nodiscard]] const body_table &table_of(const scene_tables &aTables, const body_ref &aBody) {
         return aBody.fixed ? aTables.statics : aTables.movers;
     }
@@ -96,8 +117,15 @@ namespace {
 
         virtual void statics_changed(const scene_tables &aTables, std::span<const std::uint32_t> aAdded,
             std::span<const std::uint32_t> aRemoved) override {
-            for (const auto row : aRemoved) m_Statics.remove(row);
-            for (const auto row : aAdded) m_Statics.insert(row, aTables.statics.extent[row]);
+            for (const auto row : aRemoved) {
+                m_Statics.remove(row);
+                m_StaticIndex.remove(row);
+            }
+
+            for (const auto row : aAdded) {
+                m_Statics.insert(row, aTables.statics.extent[row]);
+                m_StaticIndex.place(row, aTables.statics.extent[row], parts_of(aTables.statics, row));
+            }
         }
 
         virtual void movers_changed(const scene_tables &aTables, const delta_time_type aDeltaTime) override {
@@ -106,13 +134,23 @@ namespace {
             const auto &movers = aTables.movers;
             const auto count = static_cast<std::uint32_t>(movers.size());
 
-            m_Movers.clear();
-            m_Movers.reserve(count);
+            m_Movers.reset(count);
 
-            for (std::uint32_t row = 0; row < count; ++row)
-                m_Movers.add(row, swept(movers, row, aDeltaTime), movers.extent[row]);
+            // A chunk is of whole groups, as rows of one group may not be placed at once.
+            constexpr std::size_t CHUNK_SIZE = 32 * impl_mover_tree::GROUP_SIZE;
 
-            m_Movers.build(dispatcher_for(count));
+            const auto place = [&](const std::size_t aFirst, const std::size_t aLast) {
+                for (auto row = static_cast<std::uint32_t>(aFirst); row < aLast; ++row)
+                    m_Movers.place(row, swept(movers, row, aDeltaTime), movers.extent[row]);
+            };
+
+            if (const auto &dispatcher = dispatcher_for(count); dispatcher && count > 0)
+                dispatcher((count + CHUNK_SIZE - 1) / CHUNK_SIZE, [&](const std::size_t aChunk) {
+                    place(aChunk * CHUNK_SIZE, std::min<std::size_t>((aChunk + 1) * CHUNK_SIZE, count));
+                });
+            else place(0, count);
+
+            m_Movers.build();
 
             GDK_COLLISION_PROFILE_END(broadphase_rebuild_ns);
         }
@@ -130,39 +168,31 @@ namespace {
                 for (auto k = aBegin; k < aEnd; ++k) {
                     const auto subject = aRequest.subjects[k];
                     const auto query = swept(movers, subject, aRequest.times[k]);
+                    const auto reach = m_Statics.reach_of(query);
 
                     auto &others = aScratch.others;
                     others.clear();
-                    aScratch.statics_seen.clear();
-                    aScratch.movers_seen.clear();
                     aScratch.rows.clear();
 
-                    m_Statics.visit_overlapping(query, aScratch.statics_seen, [&](const std::uint32_t aRow) {
-                        if (statics.live[aRow] && meets(movers, subject, statics, aRow)) others.push_back({aRow, true});
+                    const auto consider = [&](const body_table &aTable, const std::uint32_t aRow, const bool aFixed) {
+                        if (meets(movers, subject, aTable, aRow))
+                            others.push_back({{aTable.trigger[aRow], !aFixed, aTable.id[aRow]}, {aRow, aFixed}});
+                    };
 
-                        return false;
+                    m_StaticIndex.visit_all(bounds_overlapped{m_Statics.cells_of(reach)}, 0, [&](const std::uint32_t aRow) {
+                        if (statics.live[aRow] && m_Statics.visits_overlapping(aRow, reach)) consider(statics, aRow, true);
                     });
 
-                    m_Movers.gather(query, subject, aScratch.movers_seen, aScratch.rows);
+                    m_Movers.gather(query, subject, aScratch.rows);
 
-                    for (const auto row : aScratch.rows) {
-                        if (!aRequest.kinematic_candidates && movers.motion[row] == body_motion::kinematic) continue;
-                        if (meets(movers, subject, movers, row)) others.push_back({row, false});
-                    }
+                    for (const auto row : aScratch.rows)
+                        if (aRequest.kinematic_candidates || movers.motion[row] != body_motion::kinematic)
+                            consider(movers, row, false);
 
-                    std::sort(others.begin(), others.end(), [&](const body_ref &aFirst, const body_ref &aSecond) {
-                        const auto &first = table_of(aTables, aFirst);
-                        const auto &second = table_of(aTables, aSecond);
+                    std::sort(others.begin(), others.end(),
+                        [](const candidate &aFirst, const candidate &aSecond) { return aFirst.order < aSecond.order; });
 
-                        if (first.trigger[aFirst.row] != second.trigger[aSecond.row])
-                            return first.trigger[aFirst.row] < second.trigger[aSecond.row];
-
-                        if (aFirst.fixed != aSecond.fixed) return aFirst.fixed;
-
-                        return first.id[aFirst.row] < second.id[aSecond.row];
-                    });
-
-                    for (const auto &other : others) aScratch.pairs.push_back({subject, other});
+                    for (const auto &other : others) aScratch.pairs.push_back({subject, other.body});
                 }
             });
 
@@ -211,85 +241,31 @@ namespace {
 
         [[nodiscard]] virtual std::optional<ray_answer> cast_ray(const scene_tables &aTables,
             const ray_query &aQuery) const override {
-            std::optional<ray_answer> nearest;
-
-            thread_local std::vector<collider_part> parts;
-            thread_local impl_row_set seen;
-
-            const auto consider = [&](const body_table &aTable, const std::uint32_t aRow, const bool aFixed) {
-                if (!aTable.live[aRow] || aTable.trigger[aRow]) return;
-                if ((aTable.on[aRow] & aQuery.layers) == 0) return;
-                if (std::find(aQuery.ignore.begin(), aQuery.ignore.end(), aTable.id[aRow]) != aQuery.ignore.end()) return;
-
-                decode_parts(aTable, aRow, parts);
-
-                const auto result = ray_against_parts(aQuery.origin, aQuery.direction,
-                    nearest ? nearest->distance : aQuery.max_distance, parts, kinematics_of(aTable, aRow, true));
-
-                if (!result || (nearest && result->entry_time >= nearest->distance)) return;
-
-                nearest = ray_answer{{aRow, aFixed}, result->entry_time, result->contact_point, result->contact_normal};
-            };
-
-            seen.clear();
-
-            m_Statics.visit_along_ray(aQuery.origin, aQuery.direction, aQuery.max_distance, seen,
-                [&](const std::uint32_t aRow) {
-                    consider(aTables.statics, aRow, true);
-
-                    return nearest ? nearest->distance : aQuery.max_distance;
-                });
+            auto nearest = nearest_static_along_ray(aTables, aQuery);
 
             if (!aQuery.statics_only)
-                for (std::uint32_t row = 0; row < aTables.movers.size(); ++row) consider(aTables.movers, row, false);
+                for (std::uint32_t row = 0; row < aTables.movers.size(); ++row)
+                    strike(aTables.movers, {row, false}, aQuery, aQuery.max_distance, nearest);
 
             return nearest;
         }
 
         [[nodiscard]] virtual std::optional<sweep_answer> cast_shape(const scene_tables &aTables,
             const capsule &aShape, const sweep_query &aQuery) const override {
-            const auto tuning = tuning_of(m_Policy, aTables.rules);
-
-            const collider_part part{capsule_shape{aShape.radius, aShape.half_height}};
-            const shape_kinematics moving{aShape.centre, aQuery.direction, aShape.rotation};
-
-            const auto extents = shape_extents(part.shape, aShape.rotation);
+            const auto extents = shape_extents(capsule_shape{aShape.radius, aShape.half_height}, aShape.rotation);
             const auto travel = aQuery.direction * aQuery.max_distance;
             const bounds reach{vector3_type::min(aShape.centre - extents, aShape.centre - extents + travel),
                 vector3_type::max(aShape.centre + extents, aShape.centre + extents + travel)};
 
-            std::optional<sweep_answer> nearest;
+            const moving_shape shape{collider_part{capsule_shape{aShape.radius, aShape.half_height}},
+                shape_kinematics{aShape.centre, aQuery.direction, aShape.rotation}, extents, tuning_of(m_Policy, aTables.rules)};
 
-            thread_local std::vector<collider_part> parts;
-            thread_local impl_row_set seen;
-
-            const auto consider = [&](const body_table &aTable, const std::uint32_t aRow, const bool aFixed) {
-                if (!aTable.live[aRow] || aTable.trigger[aRow]) return;
-                if ((aTable.on[aRow] & aQuery.layers) == 0) return;
-                if (std::find(aQuery.ignore.begin(), aQuery.ignore.end(), aTable.id[aRow]) != aQuery.ignore.end()) return;
-
-                decode_parts(aTable, aRow, parts);
-
-                const auto hit = narrow_phase_overlap_parts(std::span(&part, 1), moving, parts,
-                    kinematics_of(aTable, aRow, false), nearest ? nearest->distance : aQuery.max_distance, tuning);
-
-                if (!hit || (nearest && hit->entry_time >= nearest->distance)) return;
-
-                nearest = sweep_answer{{aRow, aFixed}, hit->entry_time, hit->contact_point, hit->contact_normal,
-                    hit->entry_time > 0 ? floating_point_type{0} : hit->penetration};
-            };
-
-            seen.clear();
-
-            m_Statics.visit_overlapping(reach, seen, [&](const std::uint32_t aRow) {
-                consider(aTables.statics, aRow, true);
-
-                return false;
-            });
+            auto nearest = nearest_static_in_path(aTables, shape, reach, aQuery);
 
             if (!aQuery.statics_only)
                 for (std::uint32_t row = 0; row < aTables.movers.size(); ++row)
-                    if (bounds_overlap(aTables.movers.extent[row], reach)) consider(aTables.movers, row, false);
+                    if (bounds_overlap(aTables.movers.extent[row], reach))
+                        meet(aTables.movers, {row, false}, shape, aQuery, aQuery.max_distance, nearest);
 
             return nearest;
         }
@@ -318,16 +294,202 @@ namespace {
         }
 
     private:
+        struct candidate final {
+            //! colliders before triggers, statics before movers, then by id
+            std::tuple<std::uint8_t, bool, collider_id_type> order;
+            body_ref body;
+        };
+
         struct scratch final {
-            impl_row_set statics_seen;
-            impl_row_set movers_seen;
             std::vector<std::uint32_t> rows;
-            std::vector<body_ref> others;
+            std::vector<candidate> others;
             std::vector<candidate_pair> pairs;
             std::vector<pair_hit> hits;
             std::vector<collider_part> subject_parts;
             std::vector<collider_part> other_parts;
         };
+
+        /// \brief a capsule on its way, as the narrow phase sees it
+        struct moving_shape final {
+            collider_part part;
+            shape_kinematics kinematics;
+            vector3_type extents;
+            impl_std_tuning tuning;
+        };
+
+        /// \brief keep in aNearest where a ray strikes a body, if that is within aDistance and nearer
+        static void strike(const body_table &aTable, const body_ref &aBody, const ray_query &aQuery,
+            const floating_point_type aDistance, std::optional<ray_answer> &aNearest) {
+            thread_local impl_thread_kept<std::vector<collider_part>> keptParts;
+            auto &parts = keptParts.get();
+
+            const auto row = aBody.row;
+            if (!is_asked_about(aTable, row, aQuery.layers, aQuery.ignore)) return;
+
+            decode_parts(aTable, row, parts);
+
+            const auto hit = ray_against_parts(aQuery.origin, aQuery.direction,
+                aNearest ? aNearest->distance : aDistance, parts, kinematics_of(aTable, row, true));
+
+            if (!hit || (aNearest && hit->entry_time >= aNearest->distance)) return;
+
+            aNearest = ray_answer{aBody, hit->entry_time, hit->contact_point, hit->contact_normal};
+        }
+
+        /// \brief keep in aNearest where a moving shape meets a body, if that is within aDistance and nearer
+        static void meet(const body_table &aTable, const body_ref &aBody, const moving_shape &aShape,
+            const sweep_query &aQuery, const floating_point_type aDistance, std::optional<sweep_answer> &aNearest) {
+            thread_local impl_thread_kept<std::vector<collider_part>> keptParts;
+            auto &parts = keptParts.get();
+
+            const auto row = aBody.row;
+            if (!is_asked_about(aTable, row, aQuery.layers, aQuery.ignore)) return;
+
+            decode_parts(aTable, row, parts);
+
+            const auto hit = narrow_phase_overlap_parts(std::span(&aShape.part, 1), aShape.kinematics, parts,
+                kinematics_of(aTable, row, false), aNearest ? aNearest->distance : aDistance, aShape.tuning,
+                contact_rule::first_touch);
+
+            if (!hit || (aNearest && hit->entry_time >= aNearest->distance)) return;
+
+            aNearest = sweep_answer{aBody, hit->entry_time, hit->contact_point, hit->contact_normal,
+                hit->entry_time > 0 ? floating_point_type{0} : hit->penetration};
+        }
+
+        /// \brief the first static a ray strikes; of several struck at one distance, the first the grid's walk comes to
+        [[nodiscard]] std::optional<ray_answer> nearest_static_along_ray(const scene_tables &aTables,
+            const ray_query &aQuery) const {
+            // A mesh's own search reaches only as far as it is told to, so hits closer together than its rounding could
+            // change with the order bodies are asked in.
+            constexpr floating_point_type TIE = 1.5e-5f;
+
+            const auto &statics = aTables.statics;
+            const auto scale = largest_component(aQuery.origin) + 1;
+            const auto tied_with = [&](const floating_point_type aDistance) {
+                return std::min(aDistance + TIE * (aDistance + scale), aQuery.max_distance);
+            };
+
+            std::optional<ray_answer> nearest;
+            auto tied = false;
+
+            const bounds_path path(aQuery.origin, aQuery.direction, vector3_type::zero, 0);
+
+            if (path.is_finite()) {
+                m_StaticIndex.visit_path(path, aQuery.max_distance, [&](const std::uint32_t aRow) {
+                    const auto within = nearest ? tied_with(nearest->distance) : aQuery.max_distance;
+
+                    std::optional<ray_answer> hit;
+                    strike(statics, {aRow, true}, aQuery, within, hit);
+                    if (!hit) return within;
+
+                    tied = nearest && nearest->distance <= tied_with(hit->distance);
+                    if (!nearest || hit->distance < nearest->distance) nearest = hit;
+
+                    return tied_with(nearest->distance);
+                });
+
+                if (!nearest || (!tied && m_Statics.surely_visits_along_ray(nearest->body.row, aQuery.origin,
+                    aQuery.direction, aQuery.max_distance, nearest->distance))) return nearest;
+
+                nearest.reset();
+            }
+
+            thread_local impl_thread_kept<impl_row_set> keptSeen;
+            auto &seen = keptSeen.get();
+            seen.clear();
+
+            m_Statics.visit_along_ray(aQuery.origin, aQuery.direction, aQuery.max_distance, seen,
+                [&](const std::uint32_t aRow) {
+                    strike(statics, {aRow, true}, aQuery, aQuery.max_distance, nearest);
+
+                    return nearest ? nearest->distance : aQuery.max_distance;
+                });
+
+            return nearest;
+        }
+
+        /// \brief the first static a moving shape meets; of several met at one distance, the first in the grid's order
+        [[nodiscard]] std::optional<sweep_answer> nearest_static_in_path(const scene_tables &aTables,
+            const moving_shape &aShape, const bounds &aReach, const sweep_query &aQuery) const {
+            // A sweep that runs out of steps reports a meeting where it stopped. With fewer than this it can stop so far
+            // from a body that the body's bounds do not tell whether it will.
+            constexpr unsigned short int FEWEST_CLOSE_STEPS = 12;
+
+            const auto &statics = aTables.statics;
+
+            std::optional<sweep_answer> nearest;
+
+            const bounds_path path(aShape.kinematics.position, aQuery.direction, aShape.extents,
+                TOUCH_SLACK + 2 * aTables.rules.penetration_depth_epsilon);
+
+            if (m_Policy.SWEEP_MAX_STEPS < FEWEST_CLOSE_STEPS || !path.is_finite()) {
+                thread_local impl_thread_kept<impl_row_set> keptSeen;
+                auto &seen = keptSeen.get();
+                seen.clear();
+
+                m_Statics.visit_overlapping(aReach, seen, [&](const std::uint32_t aRow) {
+                    meet(statics, {aRow, true}, aShape, aQuery, aQuery.max_distance, nearest);
+                    return false;
+                });
+
+                return nearest;
+            }
+
+            // Worked out once a static is reached, as many sweeps reach none.
+            std::optional<impl_static_grid::reach> reach;
+
+            const auto is_visited = [&](const std::uint32_t aRow) {
+                if (!reach) reach = m_Statics.reach_of(aReach);
+
+                return m_Statics.visits_overlapping(aRow, *reach);
+            };
+
+            auto tied = false;
+            auto surfaces = false;
+
+            m_StaticIndex.visit_path(path, aQuery.max_distance, [&](const std::uint32_t aRow) {
+                const auto within = nearest ? nearest->distance : aQuery.max_distance;
+
+                if (surfaces || !is_visited(aRow)) return within;
+
+                if (has_surface(statics, aRow) && is_asked_about(statics, aRow, aQuery.layers, aQuery.ignore)) {
+                    surfaces = true;
+                    return floating_point_type{-1};
+                }
+
+                std::optional<sweep_answer> hit;
+                meet(statics, {aRow, true}, aShape, aQuery, within, hit);
+                if (!hit) return within;
+
+                tied = nearest && hit->distance == nearest->distance;
+                nearest = hit;
+
+                return nearest->distance;
+            });
+
+            if (!surfaces && !tied) return nearest;
+
+            // What a mesh answers can depend on how far it is asked to look, and so on what was met before it.
+            const auto within = surfaces ? aQuery.max_distance : nearest->distance;
+
+            thread_local impl_thread_kept<std::vector<std::uint32_t>> keptRows;
+            auto &rows = keptRows.get();
+            rows.clear();
+
+            m_StaticIndex.visit_path(path, within, [&](const std::uint32_t aRow) {
+                if (is_visited(aRow)) rows.push_back(aRow);
+
+                return within;
+            });
+
+            m_Statics.order_as_visited(*reach, rows);
+
+            nearest.reset();
+            for (const auto row : rows) meet(statics, {row, true}, aShape, aQuery, aQuery.max_distance, nearest);
+
+            return nearest;
+        }
 
         [[nodiscard]] const task_dispatcher_type &dispatcher_for(const std::size_t aWork) const {
             static const task_dispatcher_type SERIAL{};
@@ -355,8 +517,10 @@ namespace {
         template <typename meets_type>
         [[nodiscard]] bool any_static(const scene_tables &aTables, const bounds &aReach,
             std::span<const collider_id_type> aIgnore, const meets_type &aMeets) const {
-            thread_local std::vector<collider_part> parts;
-            thread_local impl_row_set seen;
+            thread_local impl_thread_kept<std::vector<collider_part>> keptParts;
+            auto &parts = keptParts.get();
+            thread_local impl_thread_kept<impl_row_set> keptSeen;
+            auto &seen = keptSeen.get();
 
             seen.clear();
 
@@ -380,7 +544,8 @@ namespace {
         std_kernels_policy m_Policy;
         task_dispatcher_type m_Dispatcher;
         impl_static_grid m_Statics;
-        impl_mover_grid m_Movers;
+        impl_bounds_index m_StaticIndex;
+        impl_mover_tree m_Movers;
         std::vector<scratch> m_Scratch;
         std::size_t m_Chunks = 1;
     };

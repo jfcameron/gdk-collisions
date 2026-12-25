@@ -13,6 +13,7 @@ impl_sphere_collider::impl_sphere_collider(const scene_policy &aPolicy, const re
 
 void impl_sphere_collider::set_radius(const floating_point_type aRadius) {
     primary_part().size.x = aRadius;
+    bounds_changed();
 }
 
 floating_point_type impl_sphere_collider::radius() const {

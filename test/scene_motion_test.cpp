@@ -457,3 +457,27 @@ TEST_CASE("gdk::make_std_kernels refuses a policy it cannot run", "[gdk::collisi
     REQUIRE_THROWS_AS(make_std_kernels(std_kernels_policy{.SWEEP_MAX_STEPS = 0}), exception);
     REQUIRE_THROWS_AS(make_std_kernels(std_kernels_policy{.INTERNAL_EDGE_GHOST_COSINE = -1}), exception);
 }
+
+TEST_CASE("gdk::scene lets a slow sphere drift past another without touching it", "[gdk::collision]")
+{
+    const auto speed = GENERATE(.002f, .01f, .1f, 1.f);
+    const vector3_type velocity{speed, 0, 0};
+
+    fixture f;
+
+    const auto pPassed = f.scene->make_static_sphere_collider(matrix4x4_type::identity, .5f);
+
+    const auto pDrifting = f.scene->make_sphere_collider(response_handlers::slide_projecting());
+    pDrifting->set_radius(.5f);
+
+    for (int i = 0; i <= 40; ++i) {
+        pDrifting->set_position({-1.f + .05f * static_cast<floating_point_type>(i), 1.001f, 0});
+        pDrifting->set_velocity(velocity);
+
+        f.update(1.f / 60);
+
+        CAPTURE(speed, i);
+        REQUIRE(f.scene->contacts_for(*pDrifting).empty());
+        REQUIRE(pDrifting->resolved_velocity() == velocity);
+    }
+}

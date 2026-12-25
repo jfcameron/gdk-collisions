@@ -22,6 +22,8 @@ void impl_mesh_collider::set_mesh(const mesh_data_ptr_type &aMesh) {
         m_Mesh = pImplementation;
     }
     else m_Mesh = nullptr;
+
+    bounds_changed();
 }
 
 mesh_data_ptr_type impl_mesh_collider::mesh() const {

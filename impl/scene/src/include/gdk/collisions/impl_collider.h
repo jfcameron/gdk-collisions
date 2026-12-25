@@ -10,10 +10,14 @@
 #include <gdk/collisions/impl_shape.h>
 #include <gdk/collisions/impl_collision_types.h>
 
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
 namespace gdk::collisions {
+    class impl_mover_index;
+
     /// \brief state and behaviour common to every collider implementation.
     class impl_collider : public virtual collider {
     public:
@@ -78,6 +82,12 @@ namespace gdk::collisions {
         /// \brief where the collider stands, in the world
         [[nodiscard]] bounds world_bounds() const;
 
+        /// \brief tell aIndex, as its row aRow, whenever the collider's bounds may have changed
+        void be_watched_by(std::shared_ptr<impl_mover_index> aIndex, const std::uint32_t aRow);
+
+        /// \brief the index has looked at the bounds, and is to be told of the next change
+        void bounds_seen();
+
     protected:
         impl_collider(const scene_policy &, const response_handler &,
             const floating_point_type, const collider_id_type, const part_record &);
@@ -89,6 +99,9 @@ namespace gdk::collisions {
 
         [[nodiscard]] part_record &primary_part() { return m_Parts.front(); }
         [[nodiscard]] const part_record &primary_part() const { return m_Parts.front(); }
+
+        //! call after every change to where the collider stands or to its geometry
+        void bounds_changed();
 
     private:
         response_handler m_ResponseHandler;
@@ -104,6 +117,10 @@ namespace gdk::collisions {
         collision_layers_type m_On = DEFAULT_COLLISION_LAYER;
         collision_layers_type m_CollidesWith = ALL_COLLISION_LAYERS;
         vector3_type m_ResolvedVelocity;
+
+        std::shared_ptr<impl_mover_index> m_Watcher;
+        std::uint32_t m_WatchedRow = 0;
+        bool m_BoundsNoted = false;
     };
 }
 

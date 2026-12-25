@@ -10,6 +10,9 @@
 #include <gdk/collisions/impl_shape.h>
 #include <gdk/collisions/overlap.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -936,4 +939,49 @@ TEST_CASE("gdk::collisions::narrow_phase_overlap answers for a pair with no moti
     REQUIRE(result->penetration == Approx(0.2f).margin(1e-4f));
     REQUIRE(result->contact_normal.x == Approx(1.0f).margin(1e-4f));
     REQUIRE(result->entry_time == Approx(0.0f));
+}
+
+TEST_CASE("gdk::overlap a mesh meets a shape as late as its triangle does", "[gdk::collision]")
+{
+    // the triangle leans, so that a shape over its middle is well inside its bounds and only the distance to it counts
+    const triangle_shape triangle{{2, 0, 0}, {0, 1.5f, 0}, {0, 0, 1}};
+    const auto pMesh = std::dynamic_pointer_cast<const impl_mesh_data>(
+        make_mesh_data({triangle.a, triangle.b, triangle.c}, {0, 1, 2}));
+    const auto middle = (triangle.a + triangle.b + triangle.c) * (1.0f / 3.0f);
+    const auto face = (triangle.b - triangle.a).cross_product(triangle.c - triangle.a).normal();
+
+    const shape_type shapes[] = {sphere_shape{0.25f}, capsule_shape{0.125f, 0.25f}, box_shape{{0.25f, 0.125f, 0.375f}},
+        obb_shape{{0.25f, 0.125f, 0.375f}}};
+    const quaternion_type turns[] = {quaternion_type::identity, quarter_turn_about_z(), quaternion_type(vector3_type{0.4f, 1.1f, -0.7f})};
+
+    for (const auto origin : {0.0f, 7.0f, 300.0f, 20000.0f}) for (const auto speed : {0.0f, 0.5f, 40.0f})
+    for (const auto &shape : shapes) for (const auto &turn : turns) for (const auto &surfaceTurn : turns) {
+        const shape_kinematics surface{{origin, -origin, origin * 0.5f}, vector3_type::zero, surfaceTurn};
+        const auto outward = surfaceTurn * face;
+
+        const auto met = [&](const shape_type &aSurface, const floating_point_type aHeight) {
+            const body subject{shape, {surface.position + surfaceTurn * middle + outward * aHeight, outward * -speed, turn}};
+
+            return overlap_of(subject, {aSurface, surface}, 1.0f / 60.0f);
+        };
+
+        floating_point_type low = 0, high = 4;
+
+        for (int halving = 0; halving < 40; ++halving) {
+            const auto height = (low + high) * 0.5f;
+
+            (met(triangle, height) ? low : high) = height;
+        }
+
+        const auto step = std::max(low, std::abs(origin)) * std::numeric_limits<floating_point_type>::epsilon();
+
+        for (int offset = -6; offset <= 6; ++offset) {
+            const auto alone = met(triangle, low + step * offset), inMesh = met(mesh_shape{pMesh.get()}, low + step * offset);
+
+            INFO("origin " << origin << ", speed " << speed << ", shape " << shape.index() << ", offset " << offset);
+            REQUIRE(alone.has_value() == inMesh.has_value());
+
+            if (alone) REQUIRE(alone->entry_time == inMesh->entry_time);
+        }
+    }
 }

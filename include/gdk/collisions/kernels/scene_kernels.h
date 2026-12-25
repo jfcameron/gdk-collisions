@@ -43,13 +43,15 @@ namespace gdk::collisions {
         virtual void test_pairs(const scene_tables &aTables, std::span<const pair_test> aTests,
             std::vector<pair_hit> &aOut) = 0;
 
-        /// \brief the nearest collider, never a trigger, along a ray
+        /// \brief the nearest collider, never a trigger, along a ray.
+        /// The movers table may leave out movers the ray does not come near
         [[nodiscard]] virtual std::optional<ray_answer> cast_ray(const scene_tables &aTables,
             const ray_query &aQuery) const = 0;
 
         /// \brief the nearest collider, never a trigger, that a shape meets moving from where it stands.
-        /// Movers are met where they stand. A shape that begins overlapping a collider, or touching it and moving
-        /// into it, meets it at distance 0; one that begins touching it and moves along it or away does not
+        /// Movers are met where they stand, and the table may leave out those the shape does not come near.
+        /// A shape that begins overlapping a collider, or touching it and moving into it, meets it at distance 0;
+        /// one that begins touching it and moves along it or away does not
         [[nodiscard]] virtual std::optional<sweep_answer> cast_shape(const scene_tables &aTables,
             const capsule &aShape, const sweep_query &aQuery) const = 0;
 

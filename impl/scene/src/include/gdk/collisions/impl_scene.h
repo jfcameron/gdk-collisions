@@ -8,6 +8,7 @@
 #include <gdk/collisions/impl_collider.h>
 #include <gdk/collisions/impl_collider_id_pool.h>
 #include <gdk/collisions/impl_collision_event_tracker.h>
+#include <gdk/collisions/impl_mover_index.h>
 #include <gdk/collisions/impl_resolved_pair_set.h>
 #include <gdk/collisions/impl_scene_policy.h>
 
@@ -150,12 +151,20 @@ namespace gdk::collisions {
 
         [[nodiscard]] impl_collider_ptr_type owner_of(const body_ref &aBody) const;
 
+        /// \brief the movers a query could meet, in a table each thread keeps so that few queries allocate one
         struct query_movers final {
-            body_table table;
+            query_movers(const bool aStaticOnly, const impl_mover_index &aIndex, const bounds_path &aPath,
+                const floating_point_type aDistance);
+
+            query_movers(const query_movers &) = delete;
+            query_movers &operator=(const query_movers &) = delete;
+
+            //! no surface is kept alive by a query that has ended
+            ~query_movers() { clear_table(table); }
+
+            body_table &table;
             std::vector<impl_collider_ptr_type> owners;
         };
-
-        [[nodiscard]] query_movers movers_for_query(const bool aStaticOnly) const;
 
         [[nodiscard]] std::vector<collider_id_type> ignored_by_query(const collider *pIgnore) const;
 
@@ -173,7 +182,8 @@ namespace gdk::collisions {
 
         void gather_and_test(const pair_request &aRequest, const bool aOthersMove);
 
-        [[nodiscard]] std::optional<vector3_type> resolve_once(const std::uint32_t aRow, const body_ref &aOther,
+        /// \brief push two bodies apart and record that they met, unless this iteration has already
+        void resolve_once(const std::uint32_t aRow, const body_ref &aOther, const impl_collider_ptr_type &pOther,
             const overlap &aOverlap);
 
         void clear_velocities();
@@ -189,6 +199,8 @@ namespace gdk::collisions {
 
         std::vector<impl_collider_weak_ptr_type> m_DynamicColliders;
         std::vector<impl_collider_weak_ptr_type> m_DynamicTriggers;
+
+        std::shared_ptr<impl_mover_index> m_MoverIndex = std::make_shared<impl_mover_index>();
 
         surface_uses<mesh_data_ptr_type> m_MeshUses;
         surface_uses<heightfield_data_ptr_type> m_HeightfieldUses;
@@ -247,6 +259,7 @@ namespace gdk::collisions {
     std::shared_ptr<impl_type> impl_scene::make_dynamic(const response_handler &aHandler) {
         auto pBody = make_body<impl_type>(aHandler, 1);
         m_DynamicColliders.push_back(pBody);
+        impl_mover_index::watch(m_MoverIndex, m_DynamicColliders.back());
         return pBody;
     }
 

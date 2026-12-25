@@ -22,6 +22,8 @@ void impl_heightfield_collider::set_heightfield(const heightfield_data_ptr_type 
         m_Heightfield = pImplementation;
     }
     else m_Heightfield = nullptr;
+
+    bounds_changed();
 }
 
 heightfield_data_ptr_type impl_heightfield_collider::heightfield() const {

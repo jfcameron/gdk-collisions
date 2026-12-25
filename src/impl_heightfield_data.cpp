@@ -58,6 +58,7 @@ impl_heightfield_data::impl_heightfield_data(const std::size_t aColumns, const s
     m_Bounds.min = vector3_type{m_Origin.x, *extremes.first, m_Origin.z};
     m_Bounds.max = vector3_type{-m_Origin.x, *extremes.second, -m_Origin.z};
 
+    measure_heights();
     flag_internal_edges(aCoplanarTolerance);
 }
 
@@ -101,6 +102,96 @@ const impl_heightfield_data::bounds &impl_heightfield_data::root_bounds() const 
 
 std::uint8_t impl_heightfield_data::internal_edges(const std::uint32_t aTriangle) const {
     return m_InternalEdges[aTriangle];
+}
+
+void impl_heightfield_data::measure_heights() {
+    m_Grid = impl_box_grid(m_Bounds.min, m_Bounds.max);
+
+    m_Grid.step.x = m_CellSize.x;
+    m_Grid.step.z = m_CellSize.y;
+    m_Grid.scale.x = 1 / m_CellSize.x;
+    m_Grid.scale.z = 1 / m_CellSize.y;
+
+    const auto patches = [](const std::size_t aSamples) { return static_cast<std::uint32_t>((aSamples - 2) / PATCH + 1); };
+
+    std::size_t count = 0;
+
+    for (auto columns = patches(m_Columns), rows = patches(m_Rows); columns > 1 || rows > 1;) {
+        columns = (columns + 1) / 2;
+        rows = (rows + 1) / 2;
+
+        m_Levels.push_back({count, columns, rows});
+        count += std::size_t{columns} * rows;
+    }
+
+    quarters nowhere;
+
+    std::fill_n(nowhere.low, impl_lanes::COUNT, std::numeric_limits<std::uint16_t>::max());
+    std::fill_n(nowhere.high, impl_lanes::COUNT, std::uint16_t{0});
+
+    m_Quarters.assign(count, nowhere);
+
+    const auto keep = [this](const std::size_t aLevel, const std::size_t aColumn, const std::size_t aRow,
+        const std::uint16_t aLow, const std::uint16_t aHigh) {
+        auto &holder = m_Quarters[m_Levels[aLevel].first + aRow / 2 * m_Levels[aLevel].columns + aColumn / 2];
+
+        holder.low[aRow % 2 * 2 + aColumn % 2] = aLow;
+        holder.high[aRow % 2 * 2 + aColumn % 2] = aHigh;
+    };
+
+    floating_point_type steepest = 0;
+
+    for (std::size_t row = 0; row < patches(m_Rows); ++row)
+        for (std::size_t column = 0; column < patches(m_Columns); ++column) {
+            auto low = std::numeric_limits<floating_point_type>::infinity(), high = -low;
+
+            for (auto z = row * PATCH; z <= std::min((row + 1) * PATCH, m_Rows - 1); ++z)
+                for (auto x = column * PATCH; x <= std::min((column + 1) * PATCH, m_Columns - 1); ++x) {
+                    low = std::min(low, height(x, z));
+                    high = std::max(high, height(x, z));
+                }
+
+            steepest = std::max(steepest, high - low);
+
+            if (!m_Levels.empty()) keep(0, column, row, m_Grid.below(1, low), m_Grid.above(1, high));
+        }
+
+    m_LargestTriangle = {m_CellSize.x, steepest, m_CellSize.y};
+
+    for (std::size_t from = 0; from + 1 < m_Levels.size(); ++from)
+        for (std::size_t row = 0; row < m_Levels[from].rows; ++row)
+            for (std::size_t column = 0; column < m_Levels[from].columns; ++column) {
+                const auto &below = m_Quarters[m_Levels[from].first + row * m_Levels[from].columns + column];
+
+                keep(from + 1, column, row, *std::min_element(std::begin(below.low), std::end(below.low)),
+                    *std::max_element(std::begin(below.high), std::end(below.high)));
+            }
+}
+
+impl_heightfield_data::block impl_heightfield_data::block_at(const std::uint32_t aColumn, const std::uint32_t aRow) const {
+    const bool alone = aColumn + 2 == m_Columns;
+    const std::size_t next = alone ? 0 : 1;
+
+    const auto *const pNear = &m_Heights[aRow * m_Columns + aColumn], *const pFar = pNear + m_Columns;
+
+    const auto x = [&](const std::size_t aOffset) { return m_Origin.x + (aColumn + aOffset) * m_CellSize.x; };
+
+    const auto x0 = x(0), x1 = x(1), x2 = x(1 + next), xn = x(next);
+    const auto z0 = m_Origin.z + aRow * m_CellSize.y, z1 = m_Origin.z + (std::size_t{aRow} + 1) * m_CellSize.y;
+
+    const auto first = static_cast<std::uint32_t>((aRow * (m_Columns - 1) + aColumn) * 2);
+    const auto skip = static_cast<std::uint32_t>(next * 2);
+
+    return {
+        {
+            {{x0, x0, xn, xn}, {pNear[0], pNear[0], pNear[next], pNear[next]}, {z0, z0, z0, z0}},
+            {{x1, x1, x2, x2}, {pNear[1], pFar[1], pNear[1 + next], pFar[1 + next]}, {z0, z1, z0, z1}},
+            {{x1, x0, x2, xn}, {pFar[1], pFar[0], pFar[1 + next], pFar[next]}, {z1, z1, z1, z1}},
+        },
+        m_LargestTriangle.x + m_LargestTriangle.y + m_LargestTriangle.z,
+        alone ? 2u : 4u,
+        {first, first + 1, first + skip, first + skip + 1},
+    };
 }
 
 void impl_heightfield_data::flag_internal_edges(const floating_point_type aCoplanarTolerance) {
@@ -148,28 +239,32 @@ void impl_heightfield_data::flag_internal_edges(const floating_point_type aCopla
     }
 }
 
-void impl_heightfield_data::query(const bounds &aQuery, std::vector<std::uint32_t> &aOut) const {
-    const auto cellsPerRow = m_Columns - 1;
-    const auto cellRows = m_Rows - 1;
-
+impl_heightfield_data::region impl_heightfield_data::region_under(const bounds &aQuery) const {
     if (aQuery.max.x < m_Bounds.min.x || aQuery.min.x > m_Bounds.max.x
-        || aQuery.max.z < m_Bounds.min.z || aQuery.min.z > m_Bounds.max.z) return;
+        || aQuery.max.z < m_Bounds.min.z || aQuery.min.z > m_Bounds.max.z) return {};
 
     const auto to_cell = [](const floating_point_type aCoordinate,
         const floating_point_type aOrigin, const floating_point_type aSize,
         const std::size_t aLimit) {
         const auto index = static_cast<std::int64_t>(std::floor((aCoordinate - aOrigin) / aSize));
-        return static_cast<std::size_t>(std::min<std::int64_t>(std::max<std::int64_t>(index, 0),
+        return static_cast<std::uint32_t>(std::min<std::int64_t>(std::max<std::int64_t>(index, 0),
             static_cast<std::int64_t>(aLimit) - 1));
     };
 
-    const auto firstColumn = to_cell(aQuery.min.x, m_Origin.x, m_CellSize.x, cellsPerRow);
-    const auto lastColumn = to_cell(aQuery.max.x, m_Origin.x, m_CellSize.x, cellsPerRow);
-    const auto firstRow = to_cell(aQuery.min.z, m_Origin.z, m_CellSize.y, cellRows);
-    const auto lastRow = to_cell(aQuery.max.z, m_Origin.z, m_CellSize.y, cellRows);
+    return {to_cell(aQuery.min.x, m_Origin.x, m_CellSize.x, m_Columns - 1),
+        to_cell(aQuery.max.x, m_Origin.x, m_CellSize.x, m_Columns - 1),
+        to_cell(aQuery.min.z, m_Origin.z, m_CellSize.y, m_Rows - 1),
+        to_cell(aQuery.max.z, m_Origin.z, m_CellSize.y, m_Rows - 1)};
+}
 
-    for (auto row = firstRow; row <= lastRow; ++row)
-        for (auto column = firstColumn; column <= lastColumn; ++column) {
+void impl_heightfield_data::query(const bounds &aQuery, std::vector<std::uint32_t> &aOut) const {
+    const auto cellsPerRow = m_Columns - 1;
+    const auto reached = region_under(aQuery);
+
+    if (reached.empty()) return;
+
+    for (std::size_t row = reached.first_row; row <= reached.last_row; ++row)
+        for (std::size_t column = reached.first_column; column <= reached.last_column; ++column) {
             const auto cell = static_cast<std::uint32_t>(row * cellsPerRow + column);
             aOut.push_back(cell * 2);
             aOut.push_back(cell * 2 + 1);

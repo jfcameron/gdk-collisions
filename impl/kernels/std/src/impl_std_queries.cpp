@@ -1,7 +1,10 @@
 // © Joseph Cameron - MIT License
 
+#include <gdk/collisions/impl_direction.h>
 #include <gdk/collisions/impl_std_queries.h>
 #include <gdk/collisions/impl_shape_geometry.h>
+#include <gdk/collisions/impl_thread_kept.h>
+#include <gdk/collisions/impl_triangle_normal.h>
 
 #include <algorithm>
 #include <array>
@@ -98,6 +101,14 @@ namespace {
         return ray_hit{near, normal};
     }
 
+    /// \brief the normal of a rounded shape where a ray strikes it, aOffset from its core. On a shape so small that the
+    /// offset is lost to rounding, it faces the ray
+    [[nodiscard]] vector3_type round_normal(const vector3_type &aOffset, const vector3_type &aDirection) {
+        const auto normal = impl_direction(aOffset);
+
+        return normal == vector3_type::zero ? aDirection * -1.0f : normal;
+    }
+
     // from Real-Time Collision Detection by Christer Ericson, published by Morgan Kaufmann Publishers, © 2005 Elsevier Inc
     [[nodiscard]] std::optional<ray_hit> ray_sphere(const vector3_type &aOrigin, const vector3_type &aDirection,
         const floating_point_type aMax, const vector3_type &aCentre, const floating_point_type aRadius) {
@@ -125,7 +136,7 @@ namespace {
 
         if (t > aMax) return std::nullopt;
 
-        return ray_hit{std::max(0.0f, t), (aOrigin + aDirection * t - aCentre).normal()};
+        return ray_hit{std::max(0.0f, t), round_normal(aOrigin + aDirection * t - aCentre, aDirection)};
     }
 
     [[nodiscard]] std::optional<ray_hit> ray_capsule(const vector3_type &aOrigin, const vector3_type &aDirection,
@@ -176,7 +187,7 @@ namespace {
                         const auto along = (at - aA).dot_product(unit);
 
                         if (along >= 0 && along * along <= lengthSquared)
-                            keep(ray_hit{t, (at - (aA + unit * along)).normal()});
+                            keep(ray_hit{t, round_normal(at - (aA + unit * along), aDirection)});
                     }
                 }
             }
@@ -185,14 +196,19 @@ namespace {
         return best;
     }
 
-    [[nodiscard]] std::optional<ray_hit> ray_triangle(const vector3_type &aOrigin, const vector3_type &aDirection,
-        const floating_point_type aMax, const vector3_type &aA, const vector3_type &aB, const vector3_type &aC) {
-        const auto edge1 = aB - aA, edge2 = aC - aA;
+    [[nodiscard]] bool is_vertical(const vector3_type &aDirection) {
+        return aDirection.x == 0 && aDirection.z == 0 && aDirection.y != 0;
+    }
 
-        if (aDirection.x == 0 && aDirection.z == 0 && aDirection.y != 0) {
-            const auto precise = [](const vector3_type &aPoint) {
-                return gdk::math::vector3<double>{aPoint.x, aPoint.y, aPoint.z};
-            };
+    [[nodiscard]] gdk::math::vector3<double> precise(const vector3_type &aPoint) {
+        return {aPoint.x, aPoint.y, aPoint.z};
+    }
+
+    /// \brief how far along a ray strikes a triangle
+    [[nodiscard]] std::optional<floating_point_type> distance_to_triangle(const vector3_type &aOrigin,
+        const vector3_type &aDirection, const floating_point_type aMax, const vector3_type &aA, const vector3_type &aB,
+        const vector3_type &aC) {
+        if (is_vertical(aDirection)) {
             const auto first = precise(aB) - precise(aA), second = precise(aC) - precise(aA);
             const auto area = first.x * second.z - first.z * second.x;
 
@@ -212,15 +228,10 @@ namespace {
 
             if (t < 0 || t > aMax) return std::nullopt;
 
-            const auto crossed = first.cross_product(second);
-            const auto precise_normal = crossed * (1.0 / std::sqrt(crossed.length_squared()));
-            vector3_type normal{static_cast<floating_point_type>(precise_normal.x),
-                static_cast<floating_point_type>(precise_normal.y), static_cast<floating_point_type>(precise_normal.z)};
-
-            if (normal.dot_product(aDirection) > 0) normal = normal * -1.0f;
-
-            return ray_hit{static_cast<floating_point_type>(t), normal};
+            return static_cast<floating_point_type>(t);
         }
+
+        const auto edge1 = aB - aA, edge2 = aC - aA;
 
         const auto p = aDirection.cross_product(edge2);
         const auto determinant = edge1.dot_product(p);
@@ -242,11 +253,214 @@ namespace {
 
         if (t < 0 || t > aMax) return std::nullopt;
 
-        auto normal = edge1.cross_product(edge2).normal();
+        return t;
+    }
 
-        if (normal.dot_product(aDirection) > 0) normal = normal * -1.0f;
+    /// \brief distance_to_triangle for a ray that it may have turned away only for rounding. A ray through an edge or a corner
+    /// of a closed surface can round to the outside of every triangle there, and so pass between them. This rounds by far less
+    /// than one float is from the next, and lets in what is that near, so one of them at least is struck.
+    [[nodiscard]] std::optional<floating_point_type> precise_distance_to_triangle(const vector3_type &aOrigin,
+        const vector3_type &aDirection, const floating_point_type aMax, const vector3_type &aA, const vector3_type &aB,
+        const vector3_type &aC) {
+        using vector = gdk::math::vector3<double>;
 
-        return ray_hit{t, normal};
+        constexpr auto ROUNDING = 32 * std::numeric_limits<double>::epsilon();
+
+        const auto size_of = [](const vector &aVector) {
+            return std::abs(aVector.x) + std::abs(aVector.y) + std::abs(aVector.z);
+        };
+
+        const auto origin = precise(aOrigin), direction = precise(aDirection);
+        const auto a = precise(aA) - origin, b = precise(aB) - origin, c = precise(aC) - origin;
+        const auto ab = b - a, bc = c - b, ca = a - c;
+
+        const auto normal = ab.cross_product(bc);
+        const auto facing = normal.dot_product(direction);
+        if (std::abs(facing) <= ROUNDING * size_of(ab) * size_of(bc)) return std::nullopt;
+
+        const auto span = size_of(origin) + std::max({size_of(a), size_of(b), size_of(c)});
+
+        const auto is_outside = [&](const vector &aCorner, const vector &aEdge) {
+            const auto side = direction.dot_product(aCorner.cross_product(aEdge));
+
+            return (facing < 0 ? -side : side) < -ROUNDING * span * size_of(aEdge);
+        };
+
+        if (is_outside(a, ab) || is_outside(b, bc) || is_outside(c, ca)) return std::nullopt;
+
+        // where the ray begins or ends on the triangle, what distance_to_triangle rounded to stands
+        const auto margin = 8 * std::numeric_limits<floating_point_type>::epsilon() * span;
+        const auto distance = a.dot_product(normal) / facing;
+
+        if (!(distance > margin && distance < aMax - margin)) return std::nullopt;
+
+        return static_cast<floating_point_type>(distance);
+    }
+
+    /// \brief the normal of the face a ray strikes
+    [[nodiscard]] vector3_type struck_normal(const vector3_type &aDirection, const vector3_type &aA,
+        const vector3_type &aB, const vector3_type &aC) {
+        vector3_type normal;
+
+        if (is_vertical(aDirection)) normal = impl_triangle_normal(aA, aB, aC);
+        else {
+            normal = (aB - aA).cross_product(aC - aA).normal();
+
+            // normal() gives zero for a small triangle's cross product too
+            if (normal == vector3_type::zero) [[unlikely]] normal = impl_triangle_normal(aA, aB, aC);
+        }
+
+        return normal.dot_product(aDirection) > 0 ? normal * -1.0f : normal;
+    }
+
+    [[nodiscard]] std::optional<ray_hit> ray_triangle(const vector3_type &aOrigin, const vector3_type &aDirection,
+        const floating_point_type aMax, const vector3_type &aA, const vector3_type &aB, const vector3_type &aC) {
+        const auto distance = distance_to_triangle(aOrigin, aDirection, aMax, aA, aB, aC);
+
+        if (!distance) return std::nullopt;
+
+        return ray_hit{*distance, struck_normal(aDirection, aA, aB, aC)};
+    }
+
+    [[nodiscard]] floating_point_type furthest_component(const vector3_type &aVector) {
+        return std::max({std::abs(aVector.x), std::abs(aVector.y), std::abs(aVector.z)});
+    }
+
+    /// \brief a bit for each triangle of a block that distance_to_triangle may say is struck within aLimit. aSpan is no less
+    /// than any coordinate of the ray's origin and the block together.
+    /// This is distance_to_triangle's arithmetic kept clear of the division. Every quantity is within ROUNDING of the same one
+    /// there, both being within half of that of the exact one, so nothing it accepts is lost.
+    [[nodiscard]] impl_lanes::mask_type may_strike(const impl_mesh_data::block &aBlock, const vector3_type &aOrigin,
+        const vector3_type &aDirection, const floating_point_type aLimit, const floating_point_type aSpan) {
+        constexpr auto ROUNDING = 64 * std::numeric_limits<floating_point_type>::epsilon();
+
+        const auto all = impl_lanes::all;
+
+        const auto direction = impl_lanes3::all(aDirection);
+
+        const auto a = impl_lanes3::load(aBlock.corner[0]);
+        const auto edge1 = impl_lanes3::load(aBlock.corner[1]) - a, edge2 = impl_lanes3::load(aBlock.corner[2]) - a;
+        const auto s = impl_lanes3::all(aOrigin) - a;
+
+        const auto p = direction.cross_product(edge2), q = s.cross_product(edge1);
+
+        const auto determinant = edge1.dot_product(p);
+        const auto size = determinant.magnitude();
+
+        const auto u = s.dot_product(p).flipped_by(determinant);
+        const auto v = direction.dot_product(q).flipped_by(determinant);
+        const auto t = edge2.dot_product(q).flipped_by(determinant);
+
+        const auto edge = aBlock.longest_edge;
+        const auto loose = ROUNDING * edge * (aSpan + edge);
+
+        const auto least = all(0) - (size * all(4 * TRIANGLE_EDGE_SLACK) + all(loose));
+
+        return (least <= u) & (least <= v) & (u + v <= size - least) & (all(-loose * edge) <= t)
+            & (t <= all(aLimit) * (size + all(ROUNDING * edge * edge)) + all(loose * edge));
+    }
+
+    /// \brief the nearest of the triangles a ray strikes, and of several at one distance the first in the surface's
+    /// own order, whatever order they are offered in
+    template <typename data_type>
+    class nearest_triangle final {
+    public:
+        /// \param aSpan no less than any coordinate of the ray's origin and the surface together
+        nearest_triangle(const data_type &aSurface, const vector3_type &aOrigin, const vector3_type &aDirection,
+            const floating_point_type aMax, const floating_point_type aSpan)
+        : m_Surface(aSurface)
+        , m_Origin(aOrigin)
+        , m_Direction(aDirection)
+        , m_Max(aMax)
+        , m_Rounding(4 * std::numeric_limits<floating_point_type>::epsilon() * aSpan)
+        , m_Struck(aMax)
+        , m_Slipped(aMax)
+        {}
+
+        void offer(const std::uint32_t aTriangle, const vector3_type &aA, const vector3_type &aB, const vector3_type &aC) {
+            if (const auto distance = distance_to_triangle(m_Origin, m_Direction, m_Max, aA, aB, aC))
+                keep(m_Struck, *distance, aTriangle, aA, aB, aC);
+            else if (const auto closer = precise_distance_to_triangle(m_Origin, m_Direction, m_Max, aA, aB, aC)) [[unlikely]]
+                keep(m_Slipped, *closer, aTriangle, aA, aB, aC);
+        }
+
+        /// \brief no triangle further than this can be the nearest
+        [[nodiscard]] floating_point_type limit() const { return m_Struck.distance; }
+
+        [[nodiscard]] std::optional<ray_hit> best() const {
+            // a neighbour struck at the same place stands
+            const auto slipped = m_Slipped.is_struck
+                && (!m_Struck.is_struck || m_Slipped.distance < m_Struck.distance - m_Rounding);
+
+            const auto &best = slipped ? m_Slipped : m_Struck;
+            if (!best.is_struck) return std::nullopt;
+
+            return ray_hit{best.distance, struck_normal(m_Direction, best.corners.a, best.corners.b, best.corners.c)};
+        }
+
+    private:
+        struct candidate final {
+            explicit candidate(const floating_point_type aDistance) : distance(aDistance) {}
+
+            floating_point_type distance;
+            bool is_struck = false;
+            std::uint32_t triangle = 0;
+            triangle_points corners;
+        };
+
+        void keep(candidate &aBest, const floating_point_type aDistance, const std::uint32_t aTriangle,
+            const vector3_type &aA, const vector3_type &aB, const vector3_type &aC) const {
+            if (aBest.is_struck && (aDistance > aBest.distance
+                || (aDistance == aBest.distance && m_Surface.rank(aTriangle) > m_Surface.rank(aBest.triangle)))) return;
+
+            aBest.distance = aDistance;
+            aBest.is_struck = true;
+            aBest.triangle = aTriangle;
+            aBest.corners = {aA, aB, aC};
+        }
+
+        const data_type &m_Surface;
+        vector3_type m_Origin;
+        vector3_type m_Direction;
+        floating_point_type m_Max;
+        floating_point_type m_Rounding;
+
+        candidate m_Struck;
+
+        /// \brief the nearest that only precise_distance_to_triangle finds
+        candidate m_Slipped;
+    };
+
+    template <typename data_type>
+    [[nodiscard]] std::optional<ray_hit> nearest_of(const vector3_type &aOrigin, const vector3_type &aDirection,
+        const floating_point_type aMax, const data_type &aData) {
+        const auto &whole = aData.root_bounds();
+
+        const auto span = std::max({furthest_component(whole.min), furthest_component(whole.max),
+            furthest_component(aOrigin)});
+
+        // distance_to_triangle reaches TRIANGLE_EDGE_SLACK of an edge past each edge
+        const auto rounding = 64 * std::numeric_limits<floating_point_type>::epsilon() * span;
+        const auto margin = aData.largest_triangle() * (4 * TRIANGLE_EDGE_SLACK) + vector3_type{rounding, rounding, rounding};
+
+        const auto tip = aOrigin + aDirection * aMax;
+
+        nearest_triangle nearest(aData, aOrigin, aDirection, aMax, span);
+
+        const auto region = aData.region_under({vector3_type::min(aOrigin, tip), vector3_type::max(aOrigin, tip)});
+
+        aData.visit_ray(region, aOrigin, aDirection, margin, aMax,
+            [&](const impl_mesh_data::block &aBlock) {
+                const auto possible = may_strike(aBlock, aOrigin, aDirection, nearest.limit(), span);
+
+                for (std::uint32_t lane = 0; lane < aBlock.count; ++lane)
+                    if ((possible & (1u << lane)) && aData.is_within(region, aBlock, lane))
+                        nearest.offer(aBlock.triangle[lane], aBlock.at(0, lane), aBlock.at(1, lane), aBlock.at(2, lane));
+
+                return nearest.limit();
+            });
+
+        return nearest.best();
     }
 
     template <typename data_type>
@@ -259,30 +473,8 @@ namespace {
         const auto toLocal = aKinematics.orientation.inverse_unit();
         const auto origin = turned ? toLocal * (aOrigin - aKinematics.position) : aOrigin - aKinematics.position;
         const auto direction = turned ? toLocal * aDirection : aDirection;
-        const auto tip = origin + direction * aMax;
 
-        typename data_type::bounds reach;
-
-        reach.min = vector3_type::min(origin, tip);
-        reach.max = vector3_type::max(origin, tip);
-
-        thread_local std::vector<std::uint32_t> candidates;
-
-        candidates.clear();
-
-        aData.query(reach, candidates);
-
-        std::optional<ray_hit> best;
-
-        for (const auto candidate : candidates) {
-            vector3_type a, b, c;
-
-            aData.triangle(candidate, a, b, c);
-
-            const auto hit = ray_triangle(origin, direction, best ? best->distance : aMax, a, b, c);
-
-            if (hit && (!best || hit->distance < best->distance)) best = hit;
-        }
+        auto best = nearest_of(origin, direction, aMax, aData);
 
         if (best && turned) best->normal = aKinematics.orientation * best->normal;
 
@@ -464,7 +656,8 @@ namespace {
             const auto &from = polygon[i];
             const auto &to = polygon[(i + 1) % count];
 
-            area += from.x * to.z - to.x * from.z;
+            // about the axis, as far from the origin the products are too large to leave the area in their difference
+            area += (from.x - aCylinder.x) * (to.z - aCylinder.z) - (to.x - aCylinder.x) * (from.z - aCylinder.z);
         }
 
         if (std::abs(area) > TOUCH && !(positive && negative)) return true;
@@ -564,7 +757,8 @@ namespace {
             reach.max = corner ? vector3_type::max(reach.max, local) : local;
         }
 
-        thread_local std::vector<std::uint32_t> candidates;
+        thread_local impl_thread_kept<std::vector<std::uint32_t>> keptCandidates;
+        auto &candidates = keptCandidates.get();
 
         candidates.clear();
 
@@ -829,7 +1023,8 @@ namespace {
             reach.max = corner ? vector3_type::max(reach.max, local) : local;
         }
 
-        thread_local std::vector<std::uint32_t> candidates;
+        thread_local impl_thread_kept<std::vector<std::uint32_t>> keptCandidates;
+        auto &candidates = keptCandidates.get();
 
         candidates.clear();
 

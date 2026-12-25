@@ -6,7 +6,10 @@ jfc_add_tests(
     C++_STANDARD 20
 
     TEST_SOURCE_FILES
+        "${CMAKE_CURRENT_LIST_DIR}/bounds_index_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/std_grid_test.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/std_surface_query_test.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/mesh_tuning_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/collision_overlap_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/collision_parallel_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/exception_test.cpp"
@@ -15,6 +18,7 @@ jfc_add_tests(
         "${CMAKE_CURRENT_LIST_DIR}/scene_kinematic_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/scene_layer_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/scene_motion_test.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/scene_query_change_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/scene_query_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/scene_response_handler_test.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/scene_rotation_test.cpp"

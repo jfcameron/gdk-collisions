@@ -14,6 +14,7 @@ impl_capsule_collider::impl_capsule_collider(const scene_policy &aPolicy,
 
 void impl_capsule_collider::set_radius(const floating_point_type aRadius) {
     primary_part().size.x = aRadius;
+    bounds_changed();
 }
 
 floating_point_type impl_capsule_collider::radius() const {
@@ -22,6 +23,7 @@ floating_point_type impl_capsule_collider::radius() const {
 
 void impl_capsule_collider::set_half_height(const floating_point_type aHalfHeight) {
     primary_part().size.y = aHalfHeight;
+    bounds_changed();
 }
 
 floating_point_type impl_capsule_collider::half_height() const {

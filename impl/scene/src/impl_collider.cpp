@@ -1,8 +1,10 @@
 // © Joseph Cameron - MIT License
 
 #include <gdk/collisions/impl_collider.h>
+#include <gdk/collisions/impl_mover_index.h>
 
 #include <cmath>
+#include <utility>
 
 using namespace gdk::collisions;
 
@@ -37,7 +39,28 @@ const std::vector<part_record> &impl_collider::parts() const {
     return m_Parts;
 }
 
+void impl_collider::be_watched_by(std::shared_ptr<impl_mover_index> aIndex, const std::uint32_t aRow) {
+    m_Watcher = std::move(aIndex);
+    m_WatchedRow = aRow;
+    m_BoundsNoted = false;
+    bounds_changed();
+}
+
+void impl_collider::bounds_seen() {
+    m_BoundsNoted = false;
+}
+
+void impl_collider::bounds_changed() {
+    if (m_BoundsNoted || !m_Watcher) return;
+
+    m_BoundsNoted = true;
+    m_Watcher->note(m_WatchedRow);
+}
+
 void impl_collider::set_position(const vector3_type &aPos) {
+    // An update sets the position of every body, moved or not.
+    if (!m_BoundsNoted && !(position() == aPos)) bounds_changed();
+
     m_Transform.set_translation(aPos);
 }
 
@@ -46,6 +69,8 @@ void impl_collider::set_rotation(const quaternion_type &aRotation) {
 
     m_Transform.set_rotation(normalised);
     m_Rotation = normalised;
+
+    bounds_changed();
 }
 
 void impl_collider::add_rotation(const quaternion_type &aRotation) {
@@ -102,6 +127,8 @@ vector3_type impl_collider::resolved_velocity() const {
 void impl_collider::set_transform(const matrix4x4_type &aTransform) {
     m_Transform = aTransform;
     m_Rotation = aTransform.rotation().normalized();
+
+    bounds_changed();
 }
 
 matrix4x4_type impl_collider::transform() const { 

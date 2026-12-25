@@ -10,26 +10,22 @@
 using namespace gdk::collisions;
 
 namespace {
-    [[nodiscard]] std::optional<vector3_type> resolve_overlap(const impl_collider_ptr_type &aSubject,
-        const impl_collider_ptr_type &aOther, const overlap &aOverlap) {
-        const auto normal = aOverlap.contact_normal;
-        if (normal.is_effectively_zero()) return std::nullopt;
+    void push_apart(impl_collider &aSubject, impl_collider &aOther, const overlap &aOverlap) {
+        if (aOverlap.contact_normal.is_effectively_zero()) return;
 
-        const auto subjectShare = aSubject->displacement_share();
-        const auto otherShare = aOther->displacement_share();
+        const auto subjectShare = aSubject.displacement_share();
+        const auto otherShare = aOther.displacement_share();
         const auto totalShare = subjectShare + otherShare;
 
         if (totalShare > std::numeric_limits<floating_point_type>::epsilon() && aOverlap.penetration > 0.0f) {
-            const auto translation = normal * aOverlap.penetration;
+            const auto translation = aOverlap.contact_normal * aOverlap.penetration;
 
             if (subjectShare > 0.0f)
-                aSubject->set_position(aSubject->position() + translation * (subjectShare / totalShare));
+                aSubject.set_position(aSubject.position() + translation * (subjectShare / totalShare));
 
             if (otherShare > 0.0f)
-                aOther->set_position(aOther->position() - translation * (otherShare / totalShare));
+                aOther.set_position(aOther.position() - translation * (otherShare / totalShare));
         }
-
-        return normal;
     }
 }
 
@@ -64,6 +60,8 @@ void impl_scene::gather_movers(const delta_time_type aDeltaTime) {
         (pBody->is_kinematic() ? kinematics : m_MoverOwners).push_back(std::move(pBody));
         return false;
     });
+
+    impl_mover_index::forget_dead(m_MoverIndex, m_DynamicColliders);
 
     m_DynamicCount = static_cast<std::uint32_t>(m_MoverOwners.size());
     m_KinematicCount = static_cast<std::uint32_t>(kinematics.size());
@@ -184,32 +182,35 @@ void impl_scene::advance_dynamics(const delta_time_type aDeltaTime) {
 
     m_Advancement.resize(m_DynamicCount);
 
-    for (auto &state : m_Advancement) {
+    m_Subjects.clear();
+
+    for (std::uint32_t row = 0; row < m_DynamicCount; ++row) {
+        auto &state = m_Advancement[row];
         state.remaining_time = aDeltaTime;
         state.active = aDeltaTime > 0;
         state.release();
+
+        m_Subjects.push_back(row);
     }
 
     for (unsigned short int iteration = 0; iteration < m_Policy.CONSERVATIVE_ADVANCEMENT_MAX_STEPS; ++iteration) {
+        std::erase_if(m_Subjects, [&](const std::uint32_t aRow) { return !m_Advancement[aRow].active; });
+        if (m_Subjects.empty()) break;
+
         refresh_dirty();
 
-        m_Subjects.clear();
         m_Times.clear();
 
-        for (std::uint32_t row = 0; row < m_DynamicCount; ++row) {
+        for (const auto row : m_Subjects) {
             auto &state = m_Advancement[row];
-            if (!state.active) continue;
 
             state.earliest_blocking_toi = state.remaining_time;
             state.blocking_hit.reset();
             state.trigger_hits.clear();
             state.resting_contacts.clear();
 
-            m_Subjects.push_back(row);
             m_Times.push_back(state.remaining_time);
         }
-
-        if (m_Subjects.empty()) break;
 
         gather_and_test(pair_request{m_Subjects, m_Times, true}, true);
 
@@ -253,19 +254,17 @@ void impl_scene::advance_dynamics(const delta_time_type aDeltaTime) {
     GDK_COLLISION_PROFILE_END(dynamic_loop_ns);
 }
 
-std::optional<vector3_type> impl_scene::resolve_once(const std::uint32_t aRow, const body_ref &aOther,
+void impl_scene::resolve_once(const std::uint32_t aRow, const body_ref &aOther, const impl_collider_ptr_type &pOther,
     const overlap &aOverlap) {
     const auto &pSubject = m_MoverOwners[aRow];
-    const auto pOther = owner_of(aOther);
 
-    if (pOther && m_ResolvedPairs.insert(pSubject->id(), pOther->id())) {
-        mark_dirty(aOther);
-        return resolve_overlap(pSubject, pOther, aOverlap);
-    }
+    // Of a pair recorded twice only the first is kept.
+    if (!m_ResolvedPairs.insert(pSubject->id(), pOther->id())) return;
 
-    if (aOverlap.contact_normal.is_effectively_zero()) return std::nullopt;
+    mark_dirty(aOther);
+    push_apart(*pSubject, *pOther, aOverlap);
 
-    return aOverlap.contact_normal;
+    m_Events.record_collision(pSubject, pOther, aOverlap.contact_normal, aOverlap.contact_point, aOverlap.penetration);
 }
 
 void impl_scene::resolve_and_respond(const unsigned short int aIteration) {
@@ -273,10 +272,8 @@ void impl_scene::resolve_and_respond(const unsigned short int aIteration) {
 
     m_ResolvedPairs.clear();
 
-    for (std::uint32_t row = 0; row < m_DynamicCount; ++row) {
+    for (const auto row : m_Subjects) {
         auto &state = m_Advancement[row];
-        if (!state.active) continue;
-
         const auto &pBody = m_MoverOwners[row];
 
         mark_dirty(body_ref{row, false});
@@ -290,13 +287,8 @@ void impl_scene::resolve_and_respond(const unsigned short int aIteration) {
         for (const auto &each : state.trigger_hits)
             if (const auto pTrigger = owner_of(each)) m_Events.record_trigger(pBody, pTrigger);
 
-        for (const auto &[hit, other] : state.resting_contacts) {
-            const auto restingNormal = resolve_once(row, other, hit);
-
-            if (const auto pOther = owner_of(other))
-                m_Events.record_collision(pBody, pOther, restingNormal ? *restingNormal : hit.contact_normal,
-                    hit.contact_point, hit.penetration);
-        }
+        for (const auto &[hit, other] : state.resting_contacts)
+            if (const auto pOther = owner_of(other)) resolve_once(row, other, pOther, hit);
 
         if (!state.blocking_hit) {
             state.active = false;
@@ -312,17 +304,19 @@ void impl_scene::resolve_and_respond(const unsigned short int aIteration) {
 
         auto velocityChange = vector3_type::zero;
 
-        const auto oCollisionNormal = resolve_once(row, state.blocking_body, *state.blocking_hit);
+        resolve_once(row, state.blocking_body, pBlocker, *state.blocking_hit);
 
-        if (oCollisionNormal) {
+        const auto normal = state.blocking_hit->contact_normal;
+
+        if (!normal.is_effectively_zero()) {
             const auto alreadyKnown = std::any_of(state.clip_planes.begin(), state.clip_planes.end(),
                 [&](const vector3_type &aPlane) {
-                    return aPlane.dot_product(*oCollisionNormal) >= m_Policy.CLIP_PLANE_PARALLEL_COSINE;
+                    return aPlane.dot_product(normal) >= m_Policy.CLIP_PLANE_PARALLEL_COSINE;
                 });
 
-            if (!alreadyKnown) state.clip_planes.push_back(*oCollisionNormal);
+            if (!alreadyKnown) state.clip_planes.push_back(normal);
 
-            const contact_context context{*pBlocker, *state.blocking_hit, *oCollisionNormal,
+            const contact_context context{*pBlocker, *state.blocking_hit, normal,
                 state.remaining_time, state.clip_planes, aIteration, m_Policy.MIN_SWEPT_SPEED,
                 m_Policy.NORMALIZATION_THRESHOLD, m_Policy.CLIP_PLANE_PARALLEL_COSINE};
 
@@ -332,10 +326,6 @@ void impl_scene::resolve_and_respond(const unsigned short int aIteration) {
 
             velocityChange = pBody->velocity() - velocityBefore;
         }
-
-        m_Events.record_collision(pBody, pBlocker,
-            oCollisionNormal ? *oCollisionNormal : state.blocking_hit->contact_normal,
-            state.blocking_hit->contact_point, state.blocking_hit->penetration);
 
         if (state.remaining_time <= 0 || pBody->velocity().is_effectively_zero()
             || (!advanced && velocityChange.is_effectively_zero()))
@@ -348,7 +338,7 @@ void impl_scene::resolve_and_respond(const unsigned short int aIteration) {
 void impl_scene::sweep_triggers(const delta_time_type aDeltaTime) {
     GDK_COLLISION_PROFILE_BEGIN(trigger_loop_ns);
 
-    refresh_dirty();
+    if (m_DynamicCount + m_KinematicCount < m_MoverOwners.size()) refresh_dirty();
 
     for (auto row = m_DynamicCount + m_KinematicCount; row < m_MoverOwners.size(); ++row) {
         const auto &pTrigger = m_MoverOwners[row];
